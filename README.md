@@ -15,7 +15,7 @@ hands back the server's answer, including its error code and message.
 npm install @sandscale/sdk
 ```
 
-Documentation: https://sandscale.dev/docs. Source and issues: https://github.com/sandscale/sandscale-js. Licensed under Apache-2.0.
+Documentation: https://docs.sandscale.dev. Source and issues: https://github.com/sandscale/sandscale-js. Licensed under Apache-2.0.
 
 ## Quick start
 
