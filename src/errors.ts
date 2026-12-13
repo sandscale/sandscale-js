@@ -18,6 +18,8 @@ export class SandscaleError extends Error {
   readonly details?: unknown;
   /** The region the server names in the answer (`wrong_region` answers carry it). */
   readonly region?: string;
+  /** The API origin of that region (`region_url` of a `wrong_region` answer), when sent. */
+  readonly regionUrl?: string;
 
   constructor(status: number, code: string, message: string, extra: ErrorExtra = {}) {
     super(message);
@@ -27,14 +29,86 @@ export class SandscaleError extends Error {
     this.requestId = extra.requestId;
     this.details = extra.details;
     this.region = extra.region;
+    this.regionUrl = extra.regionUrl;
     Object.setPrototypeOf(this, new.target.prototype);
   }
+
+  /**
+   * The next step the server names with a refusal (`detail.next`: the templates to use, the plan
+   * that lifts a limit, when to retry), when it sent one.
+   */
+  get next(): Record<string, unknown> | undefined {
+    const d = this.details;
+    if (typeof d !== 'object' || d === null) return undefined;
+    const next = (d as Record<string, unknown>).next;
+    return typeof next === 'object' && next !== null && !Array.isArray(next) ? (next as Record<string, unknown>) : undefined;
+  }
+}
+
+/**
+ * The ledger's refusal as the server sent it (`limit` in the answer of a refused start): the limit
+ * that refused and, for the Free fair-use codes, when to try again.
+ */
+export interface FairUseLimit {
+  /** `daily_vcpu_hours`, `vcpu_hours`, `free_plan`, `ramp_boxes` or `ramp_daily_vcpu_hours`. */
+  limit?: string;
+  plan?: string;
+  allowed?: number;
+  used?: number;
+  allowedVcpuSeconds?: number;
+  usedVcpuSeconds?: number;
+  /** When the rolling 24-hour cap next has room. */
+  retryAt?: Date;
+  /** When the Free allowance renews (the organization's billing anniversary). */
+  resetsAt?: Date;
+  /** When the new-account ramp ends by itself. */
+  rampEndsAt?: Date;
+  /**
+   * What is offered to lift the new-account limit now: `github_account` only, a GitHub account older
+   * than `liftGithubMinAgeDays` linked by the person.
+   */
+  lift: string[];
+  /** How old the linked GitHub account must be, in days. */
+  liftGithubMinAgeDays?: number;
+}
+
+/**
+ * What a plan refusal names (`feature_not_in_plan`): the feature, the lowest plan that includes it
+ * and the sentences the server wrote for the customer. Every field is the server's, as sent.
+ */
+export interface PlanRefusal {
+  /** The price book feature, e.g. `sandscale.sso`. */
+  feature?: string;
+  /** The feature's name, e.g. `Single sign-on`. */
+  featureTitle?: string;
+  /** What the feature gives, one sentence. */
+  gives?: string;
+  /** The lowest plan that includes it, e.g. `team`. */
+  plan?: string;
+  /** How the customer reads that plan, e.g. `Team`. */
+  planName?: string;
+}
+
+/**
+ * The limit a 402 names in its details: the plan, which limit refused and, where the server sent
+ * them, the value in use and the largest the plan allows (`max_*`).
+ */
+export interface LimitInfo {
+  plan?: string;
+  limit?: string;
+  used?: number;
+  max?: number;
 }
 
 export interface ErrorExtra {
   requestId?: string;
+  plan?: PlanRefusal;
+  limitInfo?: LimitInfo;
+  /** The ledger's refusal (`limit` in the answer, or `details.limit`), as sent. */
+  limit?: Record<string, unknown>;
   details?: unknown;
   region?: string;
+  regionUrl?: string;
   retryAfterMs?: number;
 }
 
@@ -52,15 +126,104 @@ export class ConflictError extends SandscaleError {}
 export class LimitExceededError extends SandscaleError {
   /** How long the server asked to wait (Retry-After), in milliseconds; 0 when it did not say. */
   readonly retryAfterMs: number;
+  /** The plan and limit the answer names (402 limit codes), as sent; empty when it named none. */
+  readonly limitInfo: LimitInfo;
   constructor(status: number, code: string, message: string, extra: ErrorExtra = {}) {
     super(status, code, message, extra);
     this.retryAfterMs = extra.retryAfterMs ?? 0;
+    this.limitInfo = extra.limitInfo ?? {};
   }
 }
+function toDate(v: unknown): Date | undefined {
+  if (typeof v !== 'string') return undefined;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? undefined : d;
+}
+function toNum(v: unknown): number | undefined {
+  return typeof v === 'number' ? v : undefined;
+}
+function toFairUse(raw: Record<string, unknown> | undefined): FairUseLimit {
+  const r = raw ?? {};
+  return {
+    limit: typeof r.limit === 'string' ? r.limit : undefined,
+    plan: typeof r.plan === 'string' ? r.plan : undefined,
+    allowed: toNum(r.allowed),
+    used: toNum(r.used),
+    allowedVcpuSeconds: toNum(r.allowed_vcpu_seconds),
+    usedVcpuSeconds: toNum(r.used_vcpu_seconds),
+    retryAt: toDate(r.retry_at),
+    resetsAt: toDate(r.resets_at),
+    rampEndsAt: toDate(r.ramp_ends_at),
+    lift: Array.isArray(r.lift) ? r.lift.filter((x): x is string => typeof x === 'string') : [],
+    liftGithubMinAgeDays: toNum(r.lift_github_min_age_days),
+  };
+}
+
+/**
+ * 429 `free_daily_limit`: the Free plan's vCPU-hours of the last 24 hours are used. Running boxes are
+ * paused (nothing is deleted); starts and resumes work again at `fairUse.retryAt`.
+ */
+export class FreeDailyLimitError extends LimitExceededError {
+  readonly fairUse: FairUseLimit;
+  constructor(status: number, code: string, message: string, extra: ErrorExtra = {}) {
+    super(status, code, message, extra);
+    this.fairUse = toFairUse(extra.limit);
+  }
+  /** When the cap next has room. */
+  get retryAt(): Date | undefined {
+    return this.fairUse.retryAt;
+  }
+}
+/** 402 `free_monthly_limit`: the Free allowance of this billing period is used; it renews at `resetsAt`. */
+export class FreeMonthlyLimitError extends LimitExceededError {
+  readonly fairUse: FairUseLimit;
+  constructor(status: number, code: string, message: string, extra: ErrorExtra = {}) {
+    super(status, code, message, extra);
+    this.fairUse = toFairUse(extra.limit);
+  }
+  get resetsAt(): Date | undefined {
+    return this.fairUse.resetsAt;
+  }
+}
+/**
+ * 429 `free_new_account_limit`: a new account's boxes or daily vCPU-hours are capped. `lift` names
+ * what lifts it now: linking a GitHub account older than `fairUse.liftGithubMinAgeDays` days, the
+ * only way offered; `rampEndsAt` is when it ends by itself; `retryAt` is set for the daily cap.
+ */
+export class FreeNewAccountLimitError extends LimitExceededError {
+  readonly fairUse: FairUseLimit;
+  constructor(status: number, code: string, message: string, extra: ErrorExtra = {}) {
+    super(status, code, message, extra);
+    this.fairUse = toFairUse(extra.limit);
+  }
+  get lift(): string[] {
+    return this.fairUse.lift;
+  }
+  get rampEndsAt(): Date | undefined {
+    return this.fairUse.rampEndsAt;
+  }
+  get retryAt(): Date | undefined {
+    return this.fairUse.retryAt;
+  }
+}
+/** 403 `free_already_claimed`: another organization of your login holds the Free plan. */
+export class FreeAlreadyClaimedError extends PermissionDeniedError {}
+/**
+ * 409 `account_exists`: one person has one Sandscale login. Sign in to your existing account. The
+ * server gives the same answer whichever of the address, a GitHub account or a card matched.
+ */
+export class AccountExistsError extends ConflictError {}
 /** 429: too many requests; retry after `retryAfterMs`. */
 export class RateLimitError extends LimitExceededError {}
 /** The organization's plan does not include this, or payment is required. */
-export class EntitlementError extends SandscaleError {}
+export class EntitlementError extends SandscaleError {
+  /** For `feature_not_in_plan`: the feature and the plan that includes it, as the server sent them. */
+  readonly planRefusal: PlanRefusal;
+  constructor(status: number, code: string, message: string, extra: ErrorExtra = {}) {
+    super(status, code, message, extra);
+    this.planRefusal = extra.plan ?? {};
+  }
+}
 /** The call was sent to a region that cannot serve it (wrong region, region unavailable). */
 export class RegionError extends SandscaleError {}
 /** A kill switch (the organization's or Sandscale's) stopped the call. */
@@ -105,6 +268,18 @@ const UNAVAILABLE_CODES = new Set(['entitlement_unavailable']);
 
 /** Sorts a server answer into its error class. Exported for tests and wrappers. */
 export function errorFor(status: number, code: string, message: string, extra: ErrorExtra = {}): SandscaleError {
+  switch (code) {
+    case 'free_daily_limit':
+      return new FreeDailyLimitError(status, code, message, extra);
+    case 'free_monthly_limit':
+      return new FreeMonthlyLimitError(status, code, message, extra);
+    case 'free_new_account_limit':
+      return new FreeNewAccountLimitError(status, code, message, extra);
+    case 'free_already_claimed':
+      return new FreeAlreadyClaimedError(status, code, message, extra);
+    case 'account_exists':
+      return new AccountExistsError(status, code, message, extra);
+  }
   if (/(^|_)kill_switch/.test(code)) return new KillSwitchError(status, code, message, extra);
   if (code === 'wrong_region' || code.startsWith('region_')) return new RegionError(status, code, message, extra);
   if (code === 'sandbox_waking') return new SandboxWakingError(status, code, message, extra);
@@ -136,7 +311,7 @@ export function errorFor(status: number, code: string, message: string, extra: E
 }
 
 /**
- * Reads the server's error envelope. Keystone answers `{"error": {"code", "message",
+ * Reads the server's error envelope. Sandscale answers `{"error": {"code", "message",
  * "request_id", "detail" | "details"}}`; the bearer middleware's `wrong_region` answer also
  * carries `code` and `region` at the top level.
  */
@@ -153,8 +328,32 @@ export function parseErrorBody(status: number, statusText: string, text: string,
     if (typeof err.request_id === 'string') extra.requestId = err.request_id;
     if (err.detail !== undefined && err.detail !== null) extra.details = err.detail;
     if (err.details !== undefined && err.details !== null) extra.details = err.details;
+    const limit = body.limit ?? (typeof extra.details === 'object' && extra.details !== null ? (extra.details as Record<string, unknown>).limit : undefined);
+    if (typeof limit === 'object' && limit !== null && !Array.isArray(limit)) extra.limit = limit as Record<string, unknown>;
+    // The plan refusal names the feature and plan beside the code, or in details (Build Hosts).
+    const det = (typeof extra.details === 'object' && extra.details !== null ? extra.details : {}) as Record<string, unknown>;
+    const pick = (k: string): unknown => err[k] ?? det[k];
+    const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
+    const plan: PlanRefusal = {
+      feature: str(pick('feature')),
+      featureTitle: str(pick('feature_title')),
+      gives: str(pick('gives')),
+      plan: str(pick('plan')),
+      planName: str(pick('plan_name')),
+    };
+    if (Object.values(plan).some((v) => v !== undefined)) extra.plan = plan;
+    const maxKey = Object.keys(det).find((k) => k.startsWith('max_') && typeof det[k] === 'number');
+    const info: LimitInfo = {
+      plan: str(det.plan),
+      limit: str(det.limit) ?? str(det.field),
+      used: typeof det.used === 'number' ? det.used : undefined,
+      max: maxKey ? (det[maxKey] as number) : undefined,
+    };
+    if (Object.values(info).some((v) => v !== undefined)) extra.limitInfo = info;
     const region = err.region ?? body.region ?? body.home_region;
     if (typeof region === 'string') extra.region = region;
+    const regionUrl = err.region_url ?? body.region_url;
+    if (typeof regionUrl === 'string' && regionUrl !== '') extra.regionUrl = regionUrl;
   } catch {
     // Not JSON: keep the status text.
   }
@@ -170,4 +369,49 @@ export function retryAfterMs(value: string | null, now = Date.now()): number {
   if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
   const at = Date.parse(value);
   return Number.isNaN(at) ? 0 : Math.max(0, at - now);
+}
+
+/**
+ * The call waits for its person's approval (202 `approval_pending`): an AI agent's permission set
+ * did not allow it, so nothing ran. The person
+ * approves or denies it in the Sandscale console; once approved, repeat the same call with
+ * `{ approvalId }` within 15 minutes and it runs once.
+ */
+export class ApprovalPendingError extends SandscaleError {
+  /** The approval to repeat the call with. */
+  readonly approvalId: string;
+  /** The console page where the person decides it. */
+  readonly consoleUrl?: string;
+  /** Where to read the approval (GET). */
+  readonly poll?: string;
+  /** Why it waits. */
+  readonly reason?: string;
+
+  constructor(message: string, approvalId: string, extra: { consoleUrl?: string; poll?: string; reason?: string } = {}) {
+    super(202, 'approval_pending', message);
+    this.approvalId = approvalId;
+    this.consoleUrl = extra.consoleUrl;
+    this.poll = extra.poll;
+    this.reason = extra.reason;
+  }
+}
+
+/** The gate's held answer as an error (undefined for any other 202 body). Exported for tests. */
+export function approvalPending(text: string): ApprovalPendingError | undefined {
+  let body: Record<string, unknown>;
+  try {
+    body = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  if (!body || body.code !== 'approval_pending' || body.decided_by !== 'agent_permissions') return undefined;
+  const e = (typeof body.error === 'object' && body.error !== null ? body.error : {}) as Record<string, unknown>;
+  const s = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
+  const id = s(e.approval_id);
+  if (!id) return undefined;
+  return new ApprovalPendingError(s(e.message) ?? 'the call waits for the person\'s approval; nothing ran', id, {
+    consoleUrl: s(e.console_url),
+    poll: s(e.poll),
+    reason: s(e.reason),
+  });
 }

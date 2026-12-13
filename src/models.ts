@@ -10,7 +10,7 @@ type Raw = Record<string, unknown>;
 // Sandbox: ports, preview links, SSH
 // ---------------------------------------------------------------------------
 
-/** A TCP port of a running sandbox, exposed to its creator through Keystone. */
+/** A TCP port of a running sandbox, exposed to its creator through Sandscale. */
 export interface PortExposure extends Regional {
   id: string;
   instanceId: string;
@@ -111,6 +111,12 @@ export interface Template extends Regional {
   snapshotId?: string;
   createdBy?: string;
   createdAt?: Date;
+  /** True for a built-in template (`builtin:go`): every organization has it; it is not a row. */
+  builtin?: boolean;
+  /** For a built-in template: whether it can be started here now, why not, and what it runs. */
+  startable?: boolean;
+  reason?: string;
+  description?: string;
   raw: Raw;
 }
 
@@ -131,6 +137,41 @@ export interface TemplateBuildStatus {
   /** `building`, `ready` or `failed`. */
   status: string;
   progressPercent: number;
+  /** The newest build of a template built from a Dockerfile. */
+  build?: TemplateBuild;
+  /** Why the build failed. */
+  error?: string;
+}
+
+/** One build of a template from a Dockerfile (`templates.build`). */
+export interface TemplateBuild {
+  id: string;
+  templateId: string;
+  /** `queued`, `building`, `exporting`, `verifying`, `succeeded` or `failed`. */
+  status: string;
+  failureCode?: string;
+  failureMessage?: string;
+  imageSha256?: string;
+  imageBytes?: number;
+  createdAt?: Date;
+  startedAt?: Date;
+  finishedAt?: Date;
+}
+
+export interface BuildTemplateOptions extends CallOptions {
+  /** 2 to 64 lowercase letters, digits or hyphens. */
+  name: string;
+  version?: string;
+  /** The Dockerfile's text. */
+  dockerfile: string;
+  /** The build context: a gzip-compressed tar archive (what `COPY` and `ADD` read). */
+  context?: Uint8Array;
+  /** `ARG` values, passed to the build as `--build-arg NAME=VALUE`. */
+  buildArgs?: Record<string, string>;
+  /** Default size of the template's sandboxes. */
+  diskMb?: number;
+  memoryMb?: number;
+  cpuCount?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -178,16 +219,65 @@ export interface SandboxPolicyUpdate extends CallOptions {
 // Webhooks
 // ---------------------------------------------------------------------------
 
-export type WebhookEvent = 'instance.created' | 'instance.terminated' | 'run.completed' | 'snapshot.created' | (string & {});
+/** An event type such as `sandbox.created`, `workspace.started` or `usage.limit_reached` (see `webhooks.eventTypes()`). */
+export type WebhookEvent = string;
 
 export interface Webhook extends Regional {
   id: string;
   url: string;
   events: WebhookEvent[];
   active: boolean;
+  /** Counts secret rotations. */
+  secretVersion: number;
+  /** Set while the previous secret still signs every delivery (after a rotation). */
+  previousSecretExpiresAt?: Date;
+  /** How long before a lease ends its `*.lease_expiring` event is sent. */
+  leaseLeadSeconds?: number;
   createdAt?: Date;
   updatedAt?: Date;
   raw: Raw;
+}
+
+/** One delivery of an event to a webhook endpoint. */
+export interface WebhookDelivery extends Regional {
+  id: string;
+  webhookId: string;
+  eventId: string;
+  eventType: string;
+  resourceType: string;
+  resourceId: string;
+  /** pending, delivering, delivered, failed or refused. */
+  status: string;
+  attempts: number;
+  maxAttempts: number;
+  responseStatus?: number;
+  lastError?: string;
+  nextAttemptAt?: Date;
+  lastAttemptAt?: Date;
+  deliveredAt?: Date;
+  /** The delivery this one sends again. */
+  redeliveryOf?: string;
+  createdAt?: Date;
+  raw: Raw;
+}
+
+export interface ListWebhookDeliveriesOptions extends CallOptions {
+  /** RFC 3339 time: deliveries created before it (the previous page's `nextBefore`). */
+  before?: string;
+  limit?: number;
+}
+
+export interface WebhookDeliveryPage {
+  deliveries: WebhookDelivery[];
+  /** Pass as `before` for the next page; undefined on the last page. */
+  nextBefore?: string;
+}
+
+export interface VerifyWebhookOptions {
+  /** How far the signature's timestamp may be from now, in seconds. Default 300. */
+  toleranceSeconds?: number;
+  /** The current time in milliseconds (tests). */
+  now?: number;
 }
 
 /**
@@ -200,10 +290,10 @@ export interface CreatedWebhook extends Webhook {
 
 export interface CreateWebhookOptions extends CallOptions {
   url: string;
-  /** Default: every event. */
-  events?: WebhookEvent[];
-  /** Your own signing secret; default: the server generates one. */
-  secret?: string;
+  /** The event types to receive. */
+  events: WebhookEvent[];
+  /** How long before a lease ends its `*.lease_expiring` event is sent (60 to 86400 s, default 900). */
+  leaseLeadSeconds?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -291,7 +381,7 @@ export interface SetTraceExportOptions extends CallOptions {
   protocol: TraceExportProtocol;
   /** https only; the server refuses loopback, private and metadata addresses. */
   endpoint: string;
-  /** Sent with every export request (e.g. `DD-API-KEY`); stored in Keystone Vault, never answered. Omit to keep them; `{}` removes them. */
+  /** Sent with every export request (e.g. `DD-API-KEY`); stored in Sandscale Vault, never answered. Omit to keep them; `{}` removes them. */
   headers?: Record<string, string>;
   enabled?: boolean;
 }
@@ -396,6 +486,11 @@ export interface AccessKey extends Regional {
 export interface CreatedAccessKey {
   accessKey: AccessKey;
   readonly secretAccessKey: string;
+  /**
+   * The storage nodes hold the key, so it signs requests now. The server waits up to about
+   * 15 seconds for that before answering; `false` only when a node did not pick it up in time.
+   */
+  ready: boolean;
 }
 
 export interface CreateAccessKeyOptions extends CallOptions {
@@ -648,10 +743,44 @@ export interface PlanOffer {
   maxConcurrentBoxes: number;
   maxVcpuPerBox: number;
   networkEgress: boolean;
+  /** Longest build or lab host lease, in hours; never 0 (Free 1, Pro 4, Team 12, Enterprise custom). */
   maxLeaseHours: number;
+  /** Open build or lab host leases at once; -1 is unlimited. */
+  maxConcurrentLeases: number;
+  /** Most vCPUs one lease may take. */
+  maxVcpuPerLease: number;
+  /** Network a lease gets: `registry` (package registries only) or `full`. */
+  leaseNetwork: string;
+  /** Lab hosts the organization may register; -1 is unlimited. With `labHostsPerSeat` it is the allowance per seat. */
+  maxLabHosts: number;
+  /** True when `maxLabHosts` counts per seat. */
+  labHostsPerSeat: boolean;
+  /** Vault key/value stores the organization may create; -1 is unlimited. */
+  maxVaultStores: number;
+  /** Vault secrets the organization may keep; -1 is unlimited. */
+  maxVaultSecrets: number;
   objectStorageGb: number;
   overageAllowed: boolean;
   overageMinorPerVcpuHour: number;
+  /** What a box's network is now: `allowlist` or `open` (`allowlist` while the deployment does not offer open web). */
+  networkMode: string;
+  /** Why networkMode is the allowlist on a plan with open network ("Open web is not offered yet; ..."); empty otherwise. */
+  networkNote: string;
+  /** What a vCPU is: `shared` (a fair share on a busy host, never above the box's own) or `dedicated`. */
+  vcpuKind: string;
+  /** A new paid subscription starts with overage on and this customer spend cap, in dollars per billing period (0: none). */
+  overageDefaultOn: boolean;
+  defaultSpendCapUsd: number;
+  /** The longest a sandbox lives, in hours; -1 is unlimited. */
+  maxSessionHours: number;
+  /** A box may burst to this many times its base vCPUs (0: no burst). */
+  burstMultiplier: number;
+  /** Workspaces the organization may hold; -1 is unlimited. */
+  maxWorkspaces: number;
+  /** A sandbox's port may have a public preview link. */
+  publicPreviews: boolean;
+  /** How long the audit log is kept searchable, in days. */
+  auditRetentionDays: number;
   features: string[];
   raw: Raw;
 }
@@ -667,12 +796,26 @@ export interface PlanState {
   pendingPlan?: string;
   pendingInterval?: string;
   pendingEffectiveAt?: Date;
+  /** Seats that take effect at `pendingEffectiveAt` (a seat decrease waits for the period end). */
+  pendingSeats?: number;
+  /** The subscription has no card for its renewal. */
+  paymentMethodMissing: boolean;
   raw: Raw;
 }
 
 export interface CreditBalance {
+  /** The UTC calendar month the usage window starts in ("2026-11"); the window itself is `periodStart` to `periodEnd`. */
   month: string;
+  /** The end of the usage window (the same moment as `periodEnd`). */
   resetsAt?: Date;
+  /** The start of the usage window: a Stripe billing period on a paid plan, otherwise a UTC calendar month. */
+  periodStart?: Date;
+  /** The end of the usage window. */
+  periodEnd?: Date;
+  /** `billing_period` (a paid plan's Stripe period, or a monthly slice of a yearly one), `signup_anniversary` (Free's month from one sign-up anniversary to the next) or `calendar_month`. */
+  periodKind: string;
+  /** Included credits are pro rata: the plan or seats changed in the window, or the window was cut short. */
+  allowanceProrated: boolean;
   includedVcpuHours: string;
   usedVcpuHours: string;
   remainingVcpuHours: string;
@@ -686,12 +829,17 @@ export interface Billing {
   offer: PlanOffer;
   balance: CreditBalance;
   plans: PlanOffer[];
+  /** Paid seats taken, pending invitations included. */
+  seatsInUse: number;
+  /** Members suspended because the paid seats fell below the members (`user_id`, `email`, `display_name`, `suspended_at`); restored automatically when seats are bought. */
+  suspendedMembers: Raw[];
+  /** The seat or plan charge being collected before it applies (`id`, `kind`, `status` `charging` or `authentication_required`, `hosted_invoice_url`, ...), if any. */
+  openCharge?: Raw;
   raw: Raw;
 }
 
 export interface ChangePlanOptions extends CallOptions {
-  /** A plan id as the billing page lists it (`PlanOffer.plan`); the server decides which exist and what each costs. */
-  plan: string;
+  plan: 'free' | 'pro' | 'max' | 'team';
   interval?: 'month' | 'year';
   seats?: number;
 }
@@ -707,13 +855,101 @@ export interface Checkout {
   raw: Raw;
 }
 
+/** The rolling 24-hour cap of a plan that has one (Free). */
+export interface DailyUsage {
+  windowSeconds: number;
+  usedVcpuSeconds: number;
+  limitVcpuSeconds: number;
+  leftVcpuSeconds: number;
+  /** True while the cap is used: running boxes are paused and starts are refused until `retryAt`. */
+  atCap: boolean;
+  retryAt?: Date;
+}
+
+/** The allowance's billing period (the organization's own anniversary). */
+export interface PeriodUsage {
+  startsAt?: Date;
+  resetsAt?: Date;
+  usedVcpuSeconds: number;
+  limitVcpuSeconds: number;
+  leftVcpuSeconds: number;
+}
+
+/** The new-account ramp of the Free plan. */
+export interface RampUsage {
+  active: boolean;
+  endsAt?: Date;
+  maxBoxes: number;
+  dailyVcpuSeconds: number;
+  /** Trust signals already met. */
+  trustSignals: string[];
+  /**
+   * What is offered to lift the ramp now: `github_account` only, a GitHub account older than
+   * `githubMinAgeDays`; empty when it is not active.
+   */
+  liftWith: string[];
+  /** How old a linked GitHub account must be to lift the ramp, in days (while it is active). */
+  githubMinAgeDays?: number;
+}
+
+/** The plan's limits as the usage answer carries them (vCPU-seconds where named so; -1 is unlimited). */
+export interface UsageLimits {
+  plan: string;
+  maxBoxes: number;
+  vcpuSeconds: number;
+  gpus: boolean;
+  /** The Free plan's fair-use rules apply. */
+  fairUse: boolean;
+  dailyVcpuSeconds: number;
+  rampDays: number;
+  rampMaxBoxes: number;
+  rampDailyVcpuSeconds: number;
+  trustGithubMinAgeDays: number;
+}
+
 export interface Usage {
   month: string;
   vcpuSecondsUsed: number;
   vcpuSecondsLeft: number;
   runningBoxes: number;
   runningByRegion: Record<string, number>;
+  limits?: UsageLimits;
+  /** Set when the organization has a daily cap. */
+  daily?: DailyUsage;
+  /** Set for the Free plan. */
+  period?: PeriodUsage;
+  /** Set for the Free plan. */
+  ramp?: RampUsage;
+  /** `held`, `unclaimed` or `held_by_another` (a start is refused `free_already_claimed`); Free only. */
+  freeClaim?: string;
+  /** Code mode runs and searches of the same window; their vCPU-seconds are part of `vcpuSecondsUsed`. */
+  codeMode?: CodeModeUsage;
   raw: Raw;
+}
+
+/** Code mode runs (scripts and searches) and the vCPU-seconds they were charged: each run's CPU time rounded up to the whole second. */
+export interface CodeModeUsage {
+  runs: number;
+  vcpuSeconds: number;
+}
+
+/** What a login linked (`GET /api/v1/sandscale/identity`). */
+export interface Identity {
+  githubLinked: boolean;
+  githubLinkedAt?: Date;
+  /** The linked account is older than the plan's age: it lifts the new-account ramp. */
+  githubAccountOldEnough: boolean;
+  cardVerified: boolean;
+  /** `account_exists` when the last card was refused because another login holds it. */
+  cardRefusal?: string;
+  raw: Raw;
+}
+
+/** A started GitHub link: send the person to `authorizeUrl`, then call `githubComplete` with the code and `state`. */
+export interface GithubLinkStart {
+  authorizeUrl: string;
+  state: string;
+  expiresAt?: Date;
 }
 
 export interface RegionInfo {

@@ -115,7 +115,7 @@ function wireRetention(r: DefaultRetention): Raw {
 }
 
 /**
- * Object storage (S3 API): buckets, lifecycle, policy and access keys, through Keystone's
+ * Object storage (S3 API): buckets, lifecycle, policy and access keys, through Sandscale's
  * account actions (`POST /api/v1/svc/objects/<Action>`). Quotas and plan allowance are the
  * server's. Use an access key with any S3 client for the data itself.
  */
@@ -204,7 +204,7 @@ export class Objects {
   /**
    * Creates an S3 access key. The secret access key is returned once, as the non-enumerable
    * `secretAccessKey` property of the result: it is not in `JSON.stringify`, `console.log`,
-   * spread or the key's `raw`. Store it at once; Keystone cannot show it again.
+   * spread or the key's `raw`. Store it at once; Sandscale cannot show it again.
    */
   async createAccessKey(options: CreateAccessKeyOptions = {}): Promise<CreatedAccessKey> {
     const json: Raw = {};
@@ -215,7 +215,7 @@ export class Objects {
     if (options.prefixes !== undefined) json.Prefixes = options.prefixes;
     if (options.cidrs !== undefined) json.CIDRs = options.cidrs;
     const raw = await this.t.request<Raw>({ method: 'POST', path: '/api/v1/svc/objects/CreateAccessKey', json, ...opts(options) });
-    const out = { accessKey: toAccessKey(rec(raw.AccessKey), this.t.regionOf(options.region)) };
+    const out = { accessKey: toAccessKey(rec(raw.AccessKey), this.t.regionOf(options.region)), ready: raw.Ready === true };
     return hideSecret(out, 'secretAccessKey', raw.SecretAccessKey) as CreatedAccessKey;
   }
 

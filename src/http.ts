@@ -1,22 +1,35 @@
 // Copyright 2026 Neural Inverse
 // SPDX-License-Identifier: Apache-2.0
 
-import { ConfigurationError, ConnectionError, EntitlementError, KillSwitchError, RegionError, SandscaleError, parseErrorBody } from './errors.js';
+import { approvalPending, ConfigurationError, ConnectionError, EntitlementError, KillSwitchError, RegionError, SandscaleError, parseErrorBody } from './errors.js';
 import { VERSION } from './version.js';
 
 export const DEFAULT_BASE_URL = 'https://api.sandscale.dev';
-/** Sandscale's regional APIs ; api.sandscale.dev routes to the request's region, default US. */
+/** Sandscale's regional APIs (decision 12); api.sandscale.dev routes to the request's region, default US. */
 export const SANDSCALE_REGION_URLS: Readonly<Record<string, string>> = Object.freeze({
   us: 'https://api.us.sandscale.dev',
   eu: 'https://api.eu.sandscale.dev',
 });
 const FRONT_DOOR_HOST = 'api.sandscale.dev';
+/**
+ * Regions the front door forwards to: the global plane serves us1 itself, so a call for another
+ * region goes to api.sandscale.dev with `region=<cell id>` and the global plane sends it on. A
+ * regional host does not accept a global API key or sign-in token: regional cells create no API
+ * keys of their own, the global plane forwards with the caller's credential (https://sandscale.dev/docs/concepts/regions).
+ */
+const REGIONAL_COMPUTE_PATHS: readonly RegExp[] = [
+  /^\/api\/v1\/sandbox\/instances(\/|$)/,
+  /^\/api\/v1\/orgs\/[^/]+\/workspaces(\/|$)/,
+  /^\/api\/v1\/orgs\/[^/]+\/build\/leases(\/|$)/,
+  /^\/api\/v1\/orgs\/[^/]+\/build\/pools\/[^/]+\/leases(\/|$)/,
+];
+const FORWARDED_REGION_IDS: Readonly<Record<string, string>> = Object.freeze({ eu: 'eu1' });
 
 /** A Sandscale region's name: `us1` and `us` are the same region. */
 function sandscaleRegion(region: string): string {
   return region.toLowerCase().replace(/\d+$/, '');
 }
-/** The public names of the Sandscale regions; any region id the server lists works too. */
+/** The public names of the Sandscale regions (decision 9); any region id the server lists works too. */
 export type Region = 'us' | 'eu' | (string & {});
 
 export type TokenSource = string | (() => string | Promise<string>);
@@ -48,14 +61,23 @@ export interface CallOptions {
   region?: Region;
   /** Aborts the call. */
   signal?: AbortSignal;
+  /**
+   * Repeats a call its person approved: the id an {@link ApprovalPendingError} gave. The approval
+   * runs only the exact call it was given for (method, path, query, body), once, within 15 minutes.
+   */
+  approvalId?: string;
 }
+
+export type QueryValue = string | number | boolean;
 
 export interface RequestSpec {
   method: string;
   path: string;
-  query?: Record<string, string | number | boolean | undefined>;
+  /** A list value sends the parameter once per item. */
+  query?: Record<string, QueryValue | readonly QueryValue[] | undefined>;
   json?: unknown;
-  body?: Uint8Array;
+  /** A stream is sent once (never retried). */
+  body?: Uint8Array | Blob | ReadableStream<Uint8Array>;
   contentType?: string;
   accept?: string;
   timeoutMs?: number;
@@ -63,6 +85,10 @@ export interface RequestSpec {
   raw?: boolean;
   region?: Region;
   signal?: AbortSignal;
+  /** Sent as `Idempotency-Key`: the server runs the write once however often it is sent, so a retry is safe. */
+  idempotencyKey?: string;
+  /** Sent as `X-Keystone-Approval`: the repeat of a call its person approved. */
+  approvalId?: string;
 }
 
 interface RegionEntry {
@@ -118,6 +144,12 @@ export class Transport {
   private readonly maxRetries: number;
   private readonly fetchImpl: typeof globalThis.fetch;
   private regionList?: { at: number; entries: RegionEntry[] };
+  /**
+   * The API origin of the organization's home region, learned from a `421 wrong_region` answer's
+   * `region_url` (https://sandscale.dev/docs/concepts/regions): calls that name no region go
+   * there from then on. Undefined until such an answer.
+   */
+  private home?: string;
   /** Overridable for tests. */
   sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -157,28 +189,32 @@ export class Transport {
 
   /**
    * The API origin of a region. Explicit `regionUrls` win. On Sandscale (the front door
-   * api.sandscale.dev) a region is one of Sandscale's regional APIs, `us` and `eu` (
+   * api.sandscale.dev) a region is one of Sandscale's regional APIs, `us` and `eu` (decision 12;
    * a region id such as `us1` names the same); no lookup is made. Against another base URL (a
-   * self-hosted Keystone) the region is looked up in the server's public region list
+   * self-hosted Sandscale) the region is looked up in the server's public region list
    * (GET /api/v1/regions): an exact id, or the one live region whose id is the name followed by
    * digits.
    */
   async originFor(region?: Region): Promise<string> {
-    if (region === undefined) return this.baseUrl;
+    if (region === undefined) return this.home ?? this.baseUrl;
     const explicit = this.regionUrls[region];
     if (explicit) return explicit;
     if (this.sandscale) {
       const url = SANDSCALE_REGION_URLS[sandscaleRegion(region)];
       if (!url) {
-        throw new RegionError(0, 'region_unknown', `Sandscale has no region ${region}; use ${Object.keys(SANDSCALE_REGION_URLS).join(' or ')}`);
+        const names = Object.keys(SANDSCALE_REGION_URLS).join(', ');
+        throw new RegionError(0, 'unknown_region', `${region} is not a region: the regions are ${names}. Nothing was done; name one of them, or leave region out.`);
       }
-      return url;
+      return FORWARDED_REGION_IDS[sandscaleRegion(region)] ? this.baseUrl : url;
     }
     const entries = await this.regions();
     const exact = entries.filter((r) => r.id === region);
     const pattern = new RegExp(`^${region.replace(/[^a-z0-9-]/gi, '')}\\d+$`);
     const matches = exact.length > 0 ? exact : entries.filter((r) => pattern.test(r.id));
-    if (matches.length === 0) throw new RegionError(0, 'region_unknown', `the server lists no region ${region}`);
+    if (matches.length === 0) {
+      const names = entries.map((r) => r.id).join(', ') || 'none';
+      throw new RegionError(0, 'unknown_region', `${region} is not a region: the regions are ${names}. Nothing was done; name one of them, or leave region out.`);
+    }
     if (matches.length > 1) {
       throw new RegionError(0, 'region_ambiguous', `region ${region} matches ${matches.map((r) => r.id).join(', ')}; name one`);
     }
@@ -189,6 +225,12 @@ export class Transport {
       });
     }
     return checkUrl(entry.api_url, `the API URL of region ${entry.id}`);
+  }
+
+  /** The cell id a call names in its `region` query when the front door forwards it (`eu` is `eu1`), else undefined. */
+  forwardedRegion(region?: Region): string | undefined {
+    if (region === undefined || !this.sandscale || this.regionUrls[region]) return undefined;
+    return FORWARDED_REGION_IDS[sandscaleRegion(region)];
   }
 
   /**
@@ -230,11 +272,27 @@ export class Transport {
 
   /** Sends one request, retrying safe calls, and returns the successful response. */
   async fetchResponse(spec: RequestSpec): Promise<Response> {
-    const origin = await this.originFor(this.regionOf(spec.region));
-    let url = `${origin}${spec.path}`;
+    const region = this.regionOf(spec.region);
+    let origin = await this.originFor(region);
     const params = new URLSearchParams();
-    for (const [k, v] of Object.entries(spec.query ?? {})) if (v !== undefined) params.set(k, String(v));
-    if ([...params].length > 0) url += `?${params.toString()}`;
+    for (const [k, v] of Object.entries(spec.query ?? {})) {
+      if (v === undefined) continue;
+      if (Array.isArray(v)) for (const item of v) params.append(k, String(item));
+      else params.set(k, String(v));
+    }
+    const forwarded = this.forwardedRegion(region);
+    if (forwarded !== undefined) {
+      // Only sandboxes, cloud workspaces and build leases are served in another region. Every other
+      // route (objects, templates, policy, webhooks, snapshots, traces, lab hosts, agent tasks, ...)
+      // is served in the US only: sending it would run it there, so it is refused here, before any
+      // request (data residency).
+      if (!REGIONAL_COMPUTE_PATHS.some((re) => re.test(spec.path))) {
+        throw new RegionError(0, 'region_unsupported', `${spec.path} is served in the US only; region ${String(region)} applies to sandboxes, workspaces and build leases. Omit region (or use us) for this call`);
+      }
+      if (!params.has('region')) params.set('region', forwarded);
+    }
+    const pathAndQuery = [...params].length > 0 ? `${spec.path}?${params.toString()}` : spec.path;
+    let url = `${origin}${pathAndQuery}`;
 
     const headers: Record<string, string> = {
       Authorization: await this.authorization(),
@@ -242,6 +300,8 @@ export class Transport {
       'User-Agent': `sandscale-sdk-typescript/${VERSION}`,
     };
     if (this.orgId) headers['X-Org-ID'] = this.orgId;
+    if (spec.idempotencyKey) headers['Idempotency-Key'] = spec.idempotencyKey;
+    if (spec.approvalId) headers['X-Keystone-Approval'] = spec.approvalId;
     let body: BodyInit | undefined;
     if (spec.body !== undefined) {
       headers['Content-Type'] = spec.contentType ?? 'application/octet-stream';
@@ -251,13 +311,34 @@ export class Transport {
       body = JSON.stringify(spec.json);
     }
 
-    const retries = SAFE_METHODS.has(spec.method) ? this.maxRetries : 0;
+    // A write with an idempotency key is retried like a read: the server runs it once.
+    const retries = SAFE_METHODS.has(spec.method) || spec.idempotencyKey ? this.maxRetries : 0;
+    let followed = false;
     for (let attempt = 0; ; attempt++) {
       let error: SandscaleError;
       try {
         const response = await this.send(spec.method, url, headers, body, spec.timeoutMs, spec.signal);
+        if (response.status === 202) {
+          // The agent permission gate held the call for its person: nothing ran, so never a success.
+          const pending = approvalPending(await response.clone().text());
+          if (pending) throw pending;
+        }
         if (response.ok) return response;
         error = parseErrorBody(response.status, response.statusText, await response.text(), response.headers);
+        // A call that named no region, answered 421 wrong_region with the home region's API: sent
+        // there once (a 421 was not processed, so even a write is safe to resend) and remembered.
+        // A call that named a region keeps the error: it is never moved to another region silently.
+        if (response.status === 421 && error.code === 'wrong_region' && region === undefined && !followed && replayable(body)) {
+          const home = await this.homeOrigin(error.regionUrl);
+          if (home !== undefined && home !== origin) {
+            followed = true;
+            this.home = home;
+            origin = home;
+            url = `${origin}${pathAndQuery}`;
+            attempt--;
+            continue;
+          }
+        }
         if (!RETRY_STATUSES.has(response.status) || !retryable(error)) throw error;
       } catch (e) {
         if (!(e instanceof ConnectionError)) throw e;
@@ -271,6 +352,33 @@ export class Transport {
     }
   }
 
+  /**
+   * The origin of a `wrong_region` answer's `region_url` when it may receive this client's
+   * credential: https, and one of Sandscale's regional APIs (on api.sandscale.dev) or an API URL of
+   * the server's own region list (elsewhere). Undefined otherwise: the error is then thrown.
+   */
+  private async homeOrigin(regionUrl?: string): Promise<string | undefined> {
+    if (!regionUrl) return undefined;
+    let u: URL;
+    try {
+      u = new URL(regionUrl);
+    } catch {
+      return undefined;
+    }
+    if (u.protocol !== 'https:' || u.username || u.password) return undefined;
+    if (this.sandscale) return Object.values(SANDSCALE_REGION_URLS).includes(u.origin) ? u.origin : undefined;
+    const entries = await this.regions().catch(() => [] as RegionEntry[]);
+    return entries.some((r) => {
+      try {
+        return !!r.api_url && new URL(r.api_url).origin === u.origin;
+      } catch {
+        return false;
+      }
+    })
+      ? u.origin
+      : undefined;
+  }
+
   private async send(
     method: string,
     url: string,
@@ -282,13 +390,21 @@ export class Transport {
     const timeout = AbortSignal.timeout(timeoutMs ?? this.timeoutMs);
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
     try {
-      return await this.fetchImpl(url, { method, headers, body, signal: combined, redirect: 'error' });
+      const init: RequestInit & { duplex?: 'half' } = { method, headers, body, signal: combined, redirect: 'error' };
+      // fetch sends a stream body only as a half-duplex request.
+      if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) init.duplex = 'half';
+      return await this.fetchImpl(url, init);
     } catch (e) {
       if (signal?.aborted) throw e;
       const reason = timeout.aborted ? 'timed out' : 'failed';
       throw new ConnectionError(`${method} ${new URL(url).pathname} ${reason}`, e);
     }
   }
+}
+
+/** A body that can be sent a second time (not a stream). */
+function replayable(body: BodyInit | undefined): boolean {
+  return body === undefined || typeof body === 'string' || body instanceof Uint8Array || body instanceof ArrayBuffer || (typeof Blob !== 'undefined' && body instanceof Blob);
 }
 
 /** A kill switch, an entitlement or a region refusal never changes by retrying. */

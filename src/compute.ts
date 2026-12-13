@@ -595,7 +595,7 @@ export class LabHosts {
 
 /**
  * Agent Cloud: background coding-agent tasks run on your build hosts, queued, listed and stopped
- * through Keystone's lead routes (`/build/leads/{grant}/tasks`), never through a device agent.
+ * through Sandscale's lead routes (`/build/leads/{grant}/tasks`), never through a device agent.
  * These routes refuse API keys (`403 person_required`): build the client with the person's own
  * sign-in `token`. The grant, engine, mode, budget and repository checks are the server's.
  */
