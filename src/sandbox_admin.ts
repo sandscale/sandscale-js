@@ -5,8 +5,10 @@ import { enc, type CallOptions, type Region, type Transport } from './http.js';
 import { date, listAcrossRegions, opts, toSnapshot } from './sandboxes.js';
 import { hideSecret, withoutSecrets } from './secret.js';
 import type {
+  BuildTemplateOptions,
   CreatedWebhook,
   CreateTemplateOptions,
+  TemplateBuild,
   CreateWebhookOptions,
   ListTracesOptions,
   SandboxPolicy,
@@ -20,7 +22,11 @@ import type {
   TraceExportTest,
   TraceSpan,
   TraceSummary,
+  ListWebhookDeliveriesOptions,
+  VerifyWebhookOptions,
   Webhook,
+  WebhookDelivery,
+  WebhookDeliveryPage,
 } from './models.js';
 import type { ListResult, Snapshot } from './types.js';
 
@@ -85,6 +91,22 @@ function toTemplate(raw: Raw, region: Region | undefined): Template {
   };
 }
 
+function toBuiltinTemplate(raw: Raw, region: Region | undefined): Template {
+  return {
+    id: str(raw.id),
+    name: str(raw.name),
+    version: 'builtin',
+    status: raw.startable === true ? 'ready' : 'unavailable',
+    image: optStr(raw.image),
+    builtin: true,
+    startable: raw.startable === true,
+    reason: optStr(raw.reason),
+    description: optStr(raw.description),
+    region,
+    raw,
+  };
+}
+
 /** Sandbox templates: an image with its default resources. */
 export class Templates {
   constructor(private readonly t: Transport) {}
@@ -105,14 +127,14 @@ export class Templates {
   /** The organization's templates and the built-in ones, of one region or of every live region. */
   async list(options: CallOptions = {}): Promise<ListResult<Template>> {
     return listAcrossRegions(this.t, options.region, async (region) => {
-      const raw = await this.t.request<{ data?: Raw[]; next_cursor?: string | null; has_more?: boolean }>({
+      const raw = await this.t.request<{ data?: Raw[]; builtin?: Raw[]; next_cursor?: string | null; has_more?: boolean }>({
         method: 'GET',
         path: '/api/v1/sandbox/templates',
         region,
         signal: options.signal,
       });
       return {
-        data: (raw.data ?? []).map((x) => toTemplate(x, region)),
+        data: [...(raw.builtin ?? []).map((x) => toBuiltinTemplate(x, region)), ...(raw.data ?? []).map((x) => toTemplate(x, region))],
         page: { region, nextCursor: raw.next_cursor ?? undefined, hasMore: raw.has_more ?? false },
       };
     });
@@ -128,11 +150,83 @@ export class Templates {
     await this.t.request({ method: 'DELETE', path: `/api/v1/sandbox/templates/${enc(templateId)}`, ...opts(options) });
   }
 
-  /** Whether the template's image is building, ready or failed. */
+  /** Whether the template's image is building, ready or failed, with its newest build. */
   async buildStatus(templateId: string, options: CallOptions = {}): Promise<TemplateBuildStatus> {
     const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/templates/${enc(templateId)}/build-status`, ...opts(options) });
-    return { status: str(raw.status), progressPercent: num(raw.progress_percent) };
+    const out: TemplateBuildStatus = { status: str(raw.status), progressPercent: num(raw.progress_percent) };
+    if (raw.build && typeof raw.build === 'object') out.build = toTemplateBuild(raw.build as Raw);
+    if (typeof raw.error === 'string') out.error = raw.error;
+    return out;
   }
+
+  /**
+   * Builds a template from a Dockerfile (and an optional build context, a gzip tar archive): the
+   * server builds it in an isolated builder sandbox of the organization, boots it once and makes
+   * it ready. Returns at once with the template (status `building`) and its build; follow it
+   * with `buildStatus`, `buildLogs` or `waitForBuild`.
+   */
+  async build(options: BuildTemplateOptions): Promise<{ template: Template; build: TemplateBuild }> {
+    const boundary = `sandscale-${crypto.randomUUID()}`;
+    const enc8 = new TextEncoder();
+    const parts: Uint8Array[] = [];
+    const field = (name: string, value: string | Uint8Array, filename?: string) => {
+      const head = `--${boundary}\r\nContent-Disposition: form-data; name="${name}"${filename ? `; filename="${filename}"` : ''}\r\n` +
+        (filename ? 'Content-Type: application/octet-stream\r\n' : '') + '\r\n';
+      parts.push(enc8.encode(head), typeof value === 'string' ? enc8.encode(value) : value, enc8.encode('\r\n'));
+    };
+    field('name', options.name);
+    if (options.version !== undefined) field('version', options.version);
+    if (options.buildArgs !== undefined) field('build_args', JSON.stringify(options.buildArgs));
+    if (options.diskMb !== undefined) field('disk_size_mb', String(options.diskMb));
+    if (options.memoryMb !== undefined) field('mem_size_mb', String(options.memoryMb));
+    if (options.cpuCount !== undefined) field('cpu_count', String(options.cpuCount));
+    field('dockerfile', enc8.encode(options.dockerfile), 'Dockerfile');
+    if (options.context !== undefined) field('context', options.context, 'context.tar.gz');
+    parts.push(enc8.encode(`--${boundary}--\r\n`));
+    const body = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let off = 0;
+    for (const p of parts) {
+      body.set(p, off);
+      off += p.length;
+    }
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: '/api/v1/sandbox/templates',
+      body,
+      contentType: `multipart/form-data; boundary=${boundary}`,
+      timeoutMs: 10 * 60 * 1000,
+      ...opts(options),
+    });
+    return { template: toTemplate((raw.template ?? {}) as Raw, this.t.regionOf(options.region)), build: toTemplateBuild((raw.build ?? {}) as Raw) };
+  }
+
+  /** The newest build's log (through the organization's DLP rules). */
+  async buildLogs(templateId: string, options: CallOptions = {}): Promise<{ build: TemplateBuild; log: string }> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/templates/${enc(templateId)}/build-logs`, ...opts(options) });
+    return { build: toTemplateBuild((raw.build ?? {}) as Raw), log: str(raw.log) };
+  }
+
+  /** Waits until the template's build ends and returns its last status (ready or failed). */
+  async waitForBuild(templateId: string, options: CallOptions & { timeoutSeconds?: number; intervalMs?: number } = {}): Promise<TemplateBuildStatus> {
+    const deadline = Date.now() + (options.timeoutSeconds ?? 3600) * 1000;
+    for (;;) {
+      const st = await this.buildStatus(templateId, options);
+      if (st.status !== 'building' || Date.now() > deadline) return st;
+      await new Promise((r) => setTimeout(r, options.intervalMs ?? 2000));
+    }
+  }
+}
+
+export function toTemplateBuild(raw: Raw): TemplateBuild {
+  const b: TemplateBuild = { id: str(raw.id), templateId: str(raw.template_id), status: str(raw.status) };
+  if (typeof raw.failure_code === 'string') b.failureCode = raw.failure_code;
+  if (typeof raw.failure_message === 'string') b.failureMessage = raw.failure_message;
+  if (typeof raw.image_sha256 === 'string') b.imageSha256 = raw.image_sha256;
+  if (typeof raw.image_bytes === 'number') b.imageBytes = raw.image_bytes;
+  b.createdAt = date(raw.created_at);
+  b.startedAt = date(raw.started_at);
+  b.finishedAt = date(raw.finished_at);
+  return b;
 }
 
 function toPolicy(raw: Raw, region: Region | undefined): SandboxPolicy {
@@ -189,21 +283,47 @@ export class Policy {
 const HEX = /^[0-9a-f]+$/;
 
 /**
- * True when `signature` (the `X-Keystone-Signature` header, `sha256=<hex>`) is the HMAC-SHA256 of
- * the raw request `body` under the webhook's secret. Pass the body exactly as received, before any
- * JSON parsing. The comparison is constant time; a missing or malformed header is false. The
- * current signing carries no timestamp.
+ * True when `signature` (the `X-Sandscale-Signature` header of a delivery,
+ * `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">`) matches the raw request `body` under
+ * the webhook's `secret` and its timestamp is within the tolerance (default 5 minutes). Pass the
+ * body exactly as received, before any JSON parsing. During a secret rotation's overlap the header
+ * carries two `v1` values and either may match, so verify with the secret you hold. The comparison
+ * is constant time; a missing, malformed or stale header is false. Also drop a repeated
+ * `X-Sandscale-Event-Id` to refuse a replay inside the tolerance.
  */
-export async function verifyWebhookSignature(signature: string | null | undefined, body: string | Uint8Array, secret: string): Promise<boolean> {
-  if (!signature || !secret || !signature.startsWith('sha256=')) return false;
-  const hex = signature.slice('sha256='.length).trim().toLowerCase();
-  // A SHA-256 MAC is exactly 32 bytes: WebCrypto would accept a truncated one.
-  if (hex.length !== 64 || !HEX.test(hex)) return false;
-  const given = Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16));
-  const data = typeof body === 'string' ? new TextEncoder().encode(body) : body;
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
-  // subtle.verify compares in constant time.
-  return crypto.subtle.verify('HMAC', key, given as unknown as BufferSource, data as unknown as BufferSource);
+export async function verifyWebhookSignature(
+  signature: string | null | undefined,
+  body: string | Uint8Array,
+  secret: string,
+  options: VerifyWebhookOptions = {},
+): Promise<boolean> {
+  if (!signature || !secret) return false;
+  let t = '';
+  const sigs: string[] = [];
+  for (const part of signature.split(',')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    const k = part.slice(0, i).trim();
+    const v = part.slice(i + 1).trim().toLowerCase();
+    if (k === 't') t = v;
+    else if (k === 'v1') sigs.push(v);
+  }
+  const ts = Number(t);
+  if (!/^[0-9]{1,15}$/.test(t) || sigs.length === 0) return false;
+  if (Math.abs((options.now ?? Date.now()) - ts * 1000) > (options.toleranceSeconds ?? 300) * 1000) return false;
+  const enc = new TextEncoder();
+  const payload = typeof body === 'string' ? enc.encode(body) : body;
+  const data = new Uint8Array([...enc.encode(`${t}.`), ...payload]);
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  let ok = false;
+  for (const hex of sigs) {
+    // A SHA-256 MAC is exactly 32 bytes: WebCrypto would accept a truncated one.
+    if (hex.length !== 64 || !HEX.test(hex)) continue;
+    const given = Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16));
+    // subtle.verify compares in constant time.
+    if (await crypto.subtle.verify('HMAC', key, given as unknown as BufferSource, data as unknown as BufferSource)) ok = true;
+  }
+  return ok;
 }
 
 function toWebhook(raw: Raw, region: Region | undefined): Webhook {
@@ -212,6 +332,9 @@ function toWebhook(raw: Raw, region: Region | undefined): Webhook {
     url: str(raw.url),
     events: strs(raw.events),
     active: raw.active === true,
+    secretVersion: typeof raw.secret_version === 'number' ? raw.secret_version : 1,
+    previousSecretExpiresAt: date(raw.previous_secret_expires_at),
+    leaseLeadSeconds: optNum(raw.lease_lead_seconds),
     createdAt: date(raw.created_at),
     updatedAt: date(raw.updated_at),
     region,
@@ -219,11 +342,34 @@ function toWebhook(raw: Raw, region: Region | undefined): Webhook {
   };
 }
 
-/** Webhook endpoints for sandbox events (`instance.created`, `instance.terminated`, `run.completed`, `snapshot.created`). */
+function toDelivery(raw: Raw, region: Region | undefined): WebhookDelivery {
+  return {
+    id: str(raw.id),
+    webhookId: str(raw.webhook_id),
+    eventId: str(raw.event_id),
+    eventType: str(raw.event_type),
+    resourceType: str(raw.resource_type),
+    resourceId: str(raw.resource_id),
+    status: str(raw.status),
+    attempts: num(raw.attempts),
+    maxAttempts: num(raw.max_attempts),
+    responseStatus: optNum(raw.response_status),
+    lastError: optStr(raw.last_error),
+    nextAttemptAt: date(raw.next_attempt_at),
+    lastAttemptAt: date(raw.last_attempt_at),
+    deliveredAt: date(raw.delivered_at),
+    redeliveryOf: optStr(raw.redelivery_of),
+    createdAt: date(raw.created_at),
+    region,
+    raw,
+  };
+}
+
+/** Signed webhooks for your compute events (sandboxes, workspaces, tasks, leases, approvals, usage and billing). */
 export class Webhooks {
   constructor(private readonly t: Transport) {}
 
-  /** Verifies a delivery's `X-Keystone-Signature`; see {@link verifyWebhookSignature}. */
+  /** Verifies a delivery's `X-Sandscale-Signature`; see {@link verifyWebhookSignature}. */
   static verify = verifyWebhookSignature;
 
   async list(options: CallOptions = {}): Promise<Webhook[]> {
@@ -233,15 +379,64 @@ export class Webhooks {
 
   /** Registers an endpoint. The signing secret is shown once, on the returned object's `secret`. */
   async create(options: CreateWebhookOptions): Promise<CreatedWebhook> {
-    const json: Raw = { url: options.url };
-    if (options.events !== undefined) json.events = options.events;
-    if (options.secret !== undefined) json.secret = options.secret;
+    const json: Raw = { url: options.url, events: options.events };
+    if (options.leaseLeadSeconds !== undefined) json.lease_lead_seconds = options.leaseLeadSeconds;
     const raw = await this.t.request<Raw>({ method: 'POST', path: '/api/v1/sandbox/webhooks', json, ...opts(options) });
     return hideSecret(toWebhook(raw, this.t.regionOf(options.region)), 'secret', raw.secret) as CreatedWebhook;
   }
 
+  async get(webhookId: string, options: CallOptions = {}): Promise<Webhook> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/webhooks/${enc(webhookId)}`, ...opts(options) });
+    return toWebhook(raw, this.t.regionOf(options.region));
+  }
+
   async delete(webhookId: string, options: CallOptions = {}): Promise<void> {
     await this.t.request({ method: 'DELETE', path: `/api/v1/sandbox/webhooks/${enc(webhookId)}`, ...opts(options) });
+  }
+
+  /**
+   * Replaces the signing secret. The previous one keeps signing next to the new one for
+   * `overlapSeconds` (default 24 h, at most 7 days, 0 ends it at once). The new secret is shown
+   * once, on the returned object's `secret`.
+   */
+  async rotateSecret(webhookId: string, options: CallOptions & { overlapSeconds?: number } = {}): Promise<CreatedWebhook> {
+    const json = options.overlapSeconds === undefined ? undefined : { overlap_seconds: options.overlapSeconds };
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/webhooks/${enc(webhookId)}/rotate-secret`, json, ...opts(options) });
+    return hideSecret(toWebhook(raw, this.t.regionOf(options.region)), 'secret', raw.secret) as CreatedWebhook;
+  }
+
+  /** Queues one `webhook.test` delivery to the endpoint; follow it in `listDeliveries`. */
+  async test(webhookId: string, options: CallOptions = {}): Promise<WebhookDelivery> {
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/webhooks/${enc(webhookId)}/test`, ...opts(options) });
+    return toDelivery(raw, this.t.regionOf(options.region));
+  }
+
+  /** The delivery log of an endpoint, newest first. */
+  async listDeliveries(webhookId: string, options: ListWebhookDeliveriesOptions = {}): Promise<WebhookDeliveryPage> {
+    const raw = await this.t.request<{ deliveries?: Raw[]; next_before?: string }>({
+      method: 'GET',
+      path: `/api/v1/sandbox/webhooks/${enc(webhookId)}/deliveries`,
+      query: { before: options.before, limit: options.limit },
+      ...opts(options),
+    });
+    const region = this.t.regionOf(options.region);
+    return { deliveries: (raw.deliveries ?? []).map((d) => toDelivery(d, region)), nextBefore: optStr(raw.next_before) };
+  }
+
+  /** Sends a delivery's event again, signed afresh (at most 10 a minute per endpoint). */
+  async redeliver(webhookId: string, deliveryId: string, options: CallOptions = {}): Promise<WebhookDelivery> {
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: `/api/v1/sandbox/webhooks/${enc(webhookId)}/deliveries/${enc(deliveryId)}/redeliver`,
+      ...opts(options),
+    });
+    return toDelivery(raw, this.t.regionOf(options.region));
+  }
+
+  /** The event types an endpoint may name, with what emits each. */
+  async eventTypes(options: CallOptions = {}): Promise<Raw[]> {
+    const raw = await this.t.request<{ event_types?: Raw[] }>({ method: 'GET', path: '/api/v1/sandbox/webhooks/event-types', ...opts(options) });
+    return raw.event_types ?? [];
   }
 }
 
@@ -371,7 +566,7 @@ export class Traces {
     return toExport(raw, this.t.regionOf(options.region));
   }
 
-  /** Creates or replaces the export. Header values go to Keystone Vault and are never answered. */
+  /** Creates or replaces the export. Header values go to Sandscale Vault and are never answered. */
   async setExport(options: SetTraceExportOptions): Promise<TraceExport> {
     const json: Raw = { protocol: options.protocol, endpoint: options.endpoint };
     if (options.headers !== undefined) json.headers = options.headers;

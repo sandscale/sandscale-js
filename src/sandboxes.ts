@@ -1,32 +1,347 @@
 // Copyright 2026 Neural Inverse
 // SPDX-License-Identifier: Apache-2.0
 
+import { CommandHandle, SandboxHandle, type CommandInfo, type FileInfo, type FileListing, type ForkPage, type SandboxLifetime, type SandboxMetrics, type WriteEntry } from './handle.js';
 import { SandboxWakingError, SandscaleError, ServerError } from './errors.js';
 import { enc, type CallOptions, type Region, type Transport } from './http.js';
+import { toAttachment, toCacheResult, toVolume } from './volumes.js';
+import {
+  PROCESS_KILL_SCRIPT,
+  PROCESS_LIST_SCRIPT,
+  PROCESS_LOGS_SCRIPT,
+  PROCESS_START_SCRIPT,
+  PROCESS_WAIT_PORT_SCRIPT,
+} from './processes.js';
 import type { CreatePreviewLinkOptions, ExposePortOptions, PortExposure, PreviewLink, SandboxSshCertificate, SandboxSshInfo } from './models.js';
 import type {
+  AttachVolumeOptions,
+  BatchCommand,
+  BatchReadOptions,
+  BatchResult,
+  Notice,
+  CacheOptions,
+  CacheResult,
   CreateSandboxOptions,
+  DetachVolumeOptions,
   FileEntry,
+  Fork,
+  ForkOptions,
   ListResult,
   ListSandboxesOptions,
   OutputChunk,
   RegionPage,
+  RunBatchOptions,
   RunOptions,
   RunResult,
   Sandbox,
+  SandboxActivity,
+  SandboxActivityOptions,
   Snapshot,
+  Volume,
+  VolumeAttachment,
 } from './types.js';
 
 // The server waits for the command up to its timeout plus a 30 s worker margin.
 const EXEC_MARGIN_SECONDS = 30;
+/** The longest a batch may take as a whole (the server's bound, batch_too_long above it). */
+const BATCH_MAX_SECONDS = 3600 + 45;
 // keepAwake retries a sandbox that is still waking this often, waiting at most this long each time.
 const WAKING_RETRIES = 3;
 const WAKING_MAX_WAIT_MS = 10_000;
 
 type Raw = Record<string, unknown>;
 
+/** A background process of a sandbox (`startProcess`). */
+export interface ProcessInfo {
+  processId: string;
+  state: 'running' | 'exited' | 'lost';
+  exitCode?: number;
+  command: string;
+  /** The process's pid in the sandbox. */
+  pid?: number;
+  /** When it started and, once it exited, ended (seconds since the epoch, the sandbox's clock). */
+  startedAt?: number;
+  endedAt?: number;
+  /** How long it has run (running) or ran (exited), in seconds. */
+  durationSeconds?: number;
+  /** The last line of its output, at most 160 bytes. */
+  lastLine?: string;
+}
+
+/** A read of a background process's output (`processLogs`). */
+export interface ProcessLogs {
+  processId: string;
+  state: 'running' | 'exited' | 'lost';
+  exitCode?: number;
+  text: string;
+  /** Pass as `offset` to read on from here. */
+  nextOffset: number;
+  logBytes: number;
+}
+
+function randomHex(bytes: number): string {
+  const buf = new Uint8Array(bytes);
+  globalThis.crypto.getRandomValues(buf);
+  return [...buf].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Runs a shell line with bash -lc where the sandbox's image has bash, else sh -c (the server's
+ * sandboxwire.ShellCommand); the line is an argument, so its quoting and exit code are kept. */
+const SHELL_SCRIPT = 'command -v bash >/dev/null 2>&1 && exec bash -lc "$1"; exec sh -c "$1"';
+function shellCommand(line: string): string[] {
+  return ['sh', '-c', SHELL_SCRIPT, 'sh', line];
+}
+
 export class Sandboxes {
   constructor(private readonly t: Transport) {}
+
+  /**
+   * A handle on sandbox `id` with its files, commands and sessions. A paused sandbox is resumed
+   * first; one that ended answers 409 `instance_not_active`.
+   */
+  async connect(id: string, options: CallOptions = {}): Promise<SandboxHandle> {
+    let box = await this.get(id, options);
+    if (box.status === 'paused') {
+      await this.resume(id, options);
+      box = await this.get(id, options);
+    }
+    if (!['pending', 'starting', 'running'].includes(box.status)) {
+      throw new SandscaleError(409, 'instance_not_active', `the sandbox has ended (${box.status}); start a new one`);
+    }
+    return new SandboxHandle(this, box);
+  }
+
+  /** Starts a sandbox (as `create`) and returns a handle on it. */
+  async start(options: CreateSandboxOptions = {}): Promise<SandboxHandle> {
+    return new SandboxHandle(this, await this.create(options));
+  }
+
+  /** A handle on a sandbox record already read (`get`, `list`, `create`). */
+  handle(box: Sandbox): SandboxHandle {
+    return new SandboxHandle(this, box);
+  }
+
+  /**
+   * Makes the sandbox end `seconds` from now, longer or shorter than before, never past its plan's
+   * session length counted from its start (422 `timeout_exceeds_limit` names the cap and what is left).
+   */
+  async setTimeout(id: string, seconds: number, options: CallOptions = {}): Promise<SandboxLifetime> {
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: `/api/v1/sandbox/instances/${enc(id)}/timeout`,
+      json: { timeout_seconds: seconds },
+      // Setting the same lifetime again is harmless: a retry is safe.
+      idempotencyKey: `timeout-${id}-${seconds}-${randomHex(4)}`,
+      ...opts(options),
+    });
+    return {
+      id: String(raw.id ?? id),
+      ttlSeconds: Number(raw.ttl_seconds ?? 0),
+      startedAt: date(raw.started_at),
+      expiresAt: date(raw.expires_at),
+      maxExpiresAt: date(raw.max_expires_at),
+      limitSeconds: Number(raw.limit_seconds ?? 0),
+      boundBy: String(raw.bound_by ?? ''),
+    };
+  }
+
+  /** Describes one path: 404 `file_not_found` (a `NotFoundError`) when nothing is there. */
+  async stat(id: string, path: string, options: CallOptions = {}): Promise<FileInfo> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/instances/${enc(id)}/files/stat`, query: { path }, ...opts(options) });
+    return toFileInfo(raw);
+  }
+
+  /** Whether anything (a file, a directory, a link) is at `path`. */
+  async exists(id: string, path: string, options: CallOptions = {}): Promise<boolean> {
+    try {
+      await this.stat(id, path, options);
+      return true;
+    } catch (e) {
+      if (e instanceof SandscaleError && e.code === 'file_not_found') return false;
+      throw e;
+    }
+  }
+
+  /**
+   * Removes a file, link or empty directory (with `recursive`, a directory and its content). False
+   * when nothing was there, so a retry is safe.
+   */
+  async remove(id: string, path: string, options: CallOptions & { recursive?: boolean } = {}): Promise<boolean> {
+    const raw = await this.t.request<Raw>({
+      method: 'DELETE',
+      path: `/api/v1/sandbox/instances/${enc(id)}/files`,
+      query: { path, recursive: options.recursive ? 'true' : undefined },
+      ...opts(options),
+    });
+    return raw.removed === true;
+  }
+
+  /** Moves `from` to `to`, creating the directories above `to`; a file at `to` is replaced only with `overwrite`. */
+  async rename(id: string, from: string, to: string, options: CallOptions & { overwrite?: boolean } = {}): Promise<FileInfo> {
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: `/api/v1/sandbox/instances/${enc(id)}/files/rename`,
+      json: { from, to, overwrite: options.overwrite === true },
+      ...opts(options),
+    });
+    return toFileInfo((raw.entry as Raw | undefined) ?? {});
+  }
+
+  /** Makes a directory with its parents. False when it was already there. */
+  async makeDir(id: string, path: string, options: CallOptions = {}): Promise<boolean> {
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/files/mkdir`, json: { path }, ...opts(options) });
+    return raw.created === true;
+  }
+
+  /** Lists a directory `depth` levels deep (1 to 10, default 1); at most 10,000 entries (`truncated`). */
+  async listTree(id: string, path: string, options: CallOptions & { depth?: number } = {}): Promise<FileListing> {
+    const depth = options.depth ?? 1;
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/instances/${enc(id)}/files`, query: { path, depth }, ...opts(options) });
+    const entries = ((raw.entries as Raw[] | undefined) ?? []).map((e) => ({
+      name: String(e.name ?? ''),
+      path: String(e.path ?? ''),
+      type: String(e.type ?? 'other'),
+      isDir: e.type === 'dir',
+      size: Number(e.size_bytes ?? 0),
+      depth: Number(e.depth ?? 1),
+    }));
+    return { path: String(raw.path ?? path), depth: Number(raw.depth ?? depth), entries, truncated: raw.truncated === true };
+  }
+
+  /** Reads a file as a stream (the raw transfer route, up to its bound, 1 GiB by default). */
+  async readStream(id: string, path: string, options: CallOptions = {}): Promise<ReadableStream<Uint8Array>> {
+    const response = await this.t.request<Response>({
+      method: 'GET',
+      path: `/api/v1/sandbox/instances/${enc(id)}/files`,
+      query: { path, raw: 1 },
+      accept: 'application/octet-stream',
+      raw: true,
+      timeoutMs: 3600 * 1000,
+      ...opts(options),
+    });
+    if (!response.body) throw new SandscaleError(502, 'empty_body', `the server sent no content for ${path}`);
+    return response.body;
+  }
+
+  /** Streams a file into the sandbox; it appears at `path` only when every byte arrived. */
+  async writeStream(
+    id: string,
+    path: string,
+    data: ReadableStream<Uint8Array> | Blob | Uint8Array,
+    options: CallOptions & { mode?: string } = {},
+  ): Promise<void> {
+    await this.t.request({
+      method: 'PUT',
+      path: `/api/v1/sandbox/instances/${enc(id)}/files`,
+      query: { path, mode: options.mode },
+      body: data,
+      contentType: 'application/octet-stream',
+      timeoutMs: 3600 * 1000,
+      ...opts(options),
+    });
+  }
+
+  /** Writes many files in one request: a gzip tar archive the server unpacks below `dir` (/workspace). */
+  async writeFiles(id: string, files: WriteEntry[], options: CallOptions & { dir?: string } = {}): Promise<{ files: number; bytes: number }> {
+    const dir = options.dir ?? '/workspace';
+    const archive = await gzip(tarArchive(files, dir));
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: `/api/v1/sandbox/instances/${enc(id)}/project`,
+      query: { dir },
+      body: archive,
+      contentType: 'application/gzip',
+      timeoutMs: 600 * 1000,
+      ...opts(options),
+    });
+    return { files: Number(raw.files ?? files.length), bytes: Number(raw.bytes ?? raw.size_bytes ?? 0) };
+  }
+
+  /** CPU, memory and disk samples; `available` false with the server's reason where none are taken. */
+  async metrics(id: string, options: CallOptions = {}): Promise<SandboxMetrics> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/instances/${enc(id)}/metrics`, ...opts(options) });
+    const alloc = (raw.allocation as Raw | undefined) ?? {};
+    const samples = ((raw.metrics as Raw[] | undefined) ?? []).map((m) => ({
+      timestamp: date(m.timestamp),
+      cpuUsedPct: m.cpu_used_pct as number | undefined,
+      memUsedMb: m.mem_used_mb as number | undefined,
+      diskUsedMb: m.disk_used_mb as number | undefined,
+      diskTotalMb: m.disk_total_mb as number | undefined,
+      raw: m,
+    }));
+    return {
+      available: raw.available === true || (samples.length > 0 && !raw.code),
+      code: (raw.code as string) || undefined,
+      reason: (raw.reason as string) || undefined,
+      status: String(raw.status ?? ''),
+      allocation: { cpuCount: alloc.cpu_count as number | undefined, memoryMb: alloc.mem_total_mb as number | undefined },
+      samples,
+    };
+  }
+
+  /** Starts a command without waiting and returns its handle (`wait`, `kill`, `output`). */
+  async startCommand(id: string, command: string[] | string, options: Omit<RunOptions, 'onStdout' | 'onStderr'> = {}): Promise<CommandHandle> {
+    const argv = typeof command === 'string' ? shellCommand(command) : command;
+    const body: Raw = { command: argv, timeout_sec: options.timeoutSeconds ?? 60, wait: false };
+    if (options.env !== undefined) body.env = options.env;
+    if (options.workdir !== undefined) body.workdir = options.workdir;
+    if (options.stdin !== undefined) body.stdin = toBase64(options.stdin);
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/exec`, json: body, ...opts(options) });
+    const runId = String(raw.run_id ?? raw.id ?? '');
+    if (!runId) throw new SandscaleError(502, 'no_run_id', 'the server started the command without naming its run');
+    return new CommandHandle(this, id, runId, this.t.regionOf(options.region));
+  }
+
+  /** Reads one run (its status and, once ended, its exit code). */
+  async getRun(runId: string, options: CallOptions = {}): Promise<Raw> {
+    return this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/runs/${enc(runId)}`, ...opts(options) });
+  }
+
+  /** The commands run in a sandbox, newest first. */
+  async listCommands(id: string, options: CallOptions = {}): Promise<CommandInfo[]> {
+    const raw = await this.t.request<{ data?: Raw[] }>({ method: 'GET', path: `/api/v1/sandbox/instances/${enc(id)}/runs`, ...opts(options) });
+    return (raw.data ?? []).map((r) => ({
+      runId: String(r.id ?? ''),
+      status: String(r.status ?? ''),
+      command: Array.isArray(r.command) ? r.command.map(String) : [],
+      exitCode: typeof r.exit_code === 'number' ? r.exit_code : undefined,
+      startedAt: date(r.started_at),
+      finishedAt: date(r.finished_at),
+    }));
+  }
+
+  /** Stops a run. False when it had already ended (409 `already_finished`), so a retry is safe. */
+  async cancelRun(runId: string, options: CallOptions = {}): Promise<boolean> {
+    try {
+      await this.t.request({ method: 'DELETE', path: `/api/v1/sandbox/runs/${enc(runId)}`, ...opts(options) });
+      return true;
+    } catch (e) {
+      if (e instanceof SandscaleError && e.code === 'already_finished') return false;
+      throw e;
+    }
+  }
+
+  /** The forks made from a sandbox, newest first, each with its children. */
+  async listForks(id: string, options: CallOptions & { limit?: number; cursor?: string } = {}): Promise<ForkPage> {
+    const raw = await this.t.request<{ data?: Raw[]; next_cursor?: string | null; has_more?: boolean }>({
+      method: 'GET',
+      path: `/api/v1/sandbox/instances/${enc(id)}/forks`,
+      query: { limit: options.limit, cursor: options.cursor },
+      ...opts(options),
+    });
+    const region = this.t.regionOf(options.region);
+    return { data: (raw.data ?? []).map((f) => toFork(f, region)), nextCursor: raw.next_cursor ?? undefined, hasMore: raw.has_more === true };
+  }
+
+  /**
+   * A URL on the preview domain for `port`: exposes the port to you (or reuses your exposure) and
+   * shares it, `team` visibility unless asked otherwise.
+   */
+  async previewUrl(id: string, port: number, options: CallOptions & Partial<CreatePreviewLinkOptions> = {}): Promise<string> {
+    await this.exposePort(id, port, { region: options.region, signal: options.signal });
+    const link = await this.createPreviewLink(id, port, { ...options, visibility: options.visibility ?? 'team' });
+    return link.url;
+  }
 
   /** Starts a sandbox. Limits, entitlement and policy are decided by the server. */
   async create(options: CreateSandboxOptions = {}): Promise<Sandbox> {
@@ -50,7 +365,13 @@ export class Sandboxes {
     set('name', options.name);
     set('labels', options.labels);
     set('metadata', options.metadata);
-    const raw = await this.t.request<Raw>({ method: 'POST', path: '/api/v1/sandbox/instances', json: body, ...opts(options) });
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: '/api/v1/sandbox/instances',
+      json: body,
+      idempotencyKey: options.idempotencyKey,
+      ...opts(options),
+    });
     return toSandbox(raw, this.t.regionOf(options.region));
   }
 
@@ -65,7 +386,16 @@ export class Sandboxes {
       const raw = await this.t.request<{ data?: Raw[]; next_cursor?: string | null; has_more?: boolean }>({
         method: 'GET',
         path: '/api/v1/sandbox/instances',
-        query: { status: options.status, project_id: options.projectId, limit: options.limit, cursor: options.cursor },
+        query: {
+          status: options.status,
+          project_id: options.projectId,
+          template: options.template,
+          started_after: options.startedAfter?.toISOString().replace(/\.\d{3}Z$/, 'Z'),
+          ...Object.fromEntries(Object.entries(options.labels ?? {}).map(([k, v]) => [`label.${k}`, v])),
+          ...Object.fromEntries(Object.entries(options.metadata ?? {}).map(([k, v]) => [`metadata.${k}`, v])),
+          limit: options.limit,
+          cursor: options.cursor,
+        },
         region,
         signal: options.signal,
       });
@@ -74,6 +404,30 @@ export class Sandboxes {
         page: { region, nextCursor: raw.next_cursor ?? undefined, hasMore: raw.has_more ?? false },
       };
     });
+  }
+
+  /**
+   * Your own commands (one per exec) per UTC day for the last `days` days ending today, in one
+   * region. Other people's commands are never counted.
+   */
+  async activity(options: SandboxActivityOptions = {}): Promise<SandboxActivity> {
+    const raw = await this.t.request<Raw>({
+      method: 'GET',
+      path: '/api/v1/sandbox/activity',
+      query: { days: options.days },
+      ...opts(options),
+    });
+    const days = Array.isArray(raw.days) ? raw.days : [];
+    return {
+      from: String(raw.from ?? ''),
+      to: String(raw.to ?? ''),
+      total: Number(raw.total ?? 0),
+      days: days.map((d) => {
+        const day = (d ?? {}) as Raw;
+        return { date: String(day.date ?? ''), count: Number(day.count ?? 0) };
+      }),
+      region: this.t.regionOf(options.region),
+    };
   }
 
   /** Stops the sandbox and releases it. */
@@ -119,6 +473,24 @@ export class Sandboxes {
   }
 
   /**
+   * Grows a running sandbox's disk to `diskMb` MiB in place: no restart, its files and processes
+   * stay. The disk only grows, within the plan's and the policy's max_disk_mb; the part above the
+   * plan's included disk drains the plan's hours from now (`extra_disk_mb`).
+   */
+  async growDisk(
+    id: string,
+    diskMb: number,
+    options: CallOptions = {},
+  ): Promise<{ id: string; disk_mb: number; previous_disk_mb: number; extra_disk_mb: number; file_system_bytes?: number }> {
+    return this.t.request({
+      method: 'POST',
+      path: `/api/v1/sandbox/instances/${enc(id)}/disk`,
+      json: { disk_mb: diskMb },
+      ...opts(options),
+    });
+  }
+
+  /**
    * Optional hint that a call to the sandbox is about to start (for example once a model has
    * answered and before the tool call runs): a hibernated sandbox starts waking early. It is
    * fire-and-forget: it never throws (a `SandboxWakingError` included: the wake is already under
@@ -137,6 +509,30 @@ export class Sandboxes {
     return toSnapshot(raw, this.t.regionOf(options.region));
   }
 
+  /**
+   * Forks a running microVM sandbox into `count` sandboxes from one memory snapshot, each with a
+   * copy-on-write copy of its disk (best-of-N, evaluations, rollouts). Every child is a sandbox of
+   * its own: use its id with `run`, `readFile`, `stop`. Children that did not start are listed
+   * with their error; the call fails only when none started.
+   */
+  async fork(id: string, options: ForkOptions & CallOptions): Promise<Fork> {
+    const json: Raw = { count: options.count };
+    if (options.timeoutSeconds !== undefined) json.ttl_seconds = options.timeoutSeconds;
+    if (options.vaultEnv?.length) json.vault_env = options.vaultEnv;
+    if (options.forUser) {
+      json.for_user = options.forUser;
+      json.copy_acknowledged = options.copyAcknowledged === true;
+    }
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/fork`, json, ...opts(options) });
+    return toFork(raw, this.t.regionOf(options.region));
+  }
+
+  /** Reads a fork and its children. */
+  async getFork(forkId: string, options: CallOptions = {}): Promise<Fork> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/forks/${enc(forkId)}`, ...opts(options) });
+    return toFork(raw, this.t.regionOf(options.region));
+  }
+
   /** The snapshots of one sandbox. */
   async listSnapshots(id: string, options: CallOptions = {}): Promise<Snapshot[]> {
     // The server answers {"snapshots": [...]}.
@@ -153,7 +549,7 @@ export class Sandboxes {
    * (`streamed: false`).
    */
   async run(id: string, command: string[] | string, options: RunOptions = {}): Promise<RunResult> {
-    const argv = typeof command === 'string' ? ['sh', '-c', command] : command;
+    const argv = typeof command === 'string' ? shellCommand(command) : command;
     const timeoutSeconds = options.timeoutSeconds ?? 60;
     const body: Raw = { command: argv, timeout_sec: timeoutSeconds };
     if (options.env !== undefined) body.env = options.env;
@@ -190,6 +586,75 @@ export class Sandboxes {
       final = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/runs/${enc(runId)}`, ...opts(options) });
     }
     return toRunResult({ ...final, run_id: runId }, out.stdout, out.stderr, true);
+  }
+
+  /**
+   * Runs several commands at once in one sandbox (test shards) and waits for all of them: every
+   * exit code and output, in order. At most the box's parallelism run at once (2 per vCPU, at
+   * most 16; `maxParallel` lowers it). Each command is checked, recorded and audited as `run`'s.
+   * With `wait: false` the answer comes as soon as every command is recorded: read it with `batch()`.
+   */
+  async runBatch(id: string, commands: Array<BatchCommand | string[] | string>, options: RunBatchOptions = {}): Promise<BatchResult> {
+    const timeoutSeconds = options.timeoutSeconds ?? 60;
+    const body: Raw = {
+      commands: commands.map((c) => {
+        const cmd: BatchCommand = typeof c === 'string' || Array.isArray(c) ? { command: c } : c;
+        const out: Raw = { command: typeof cmd.command === 'string' ? shellCommand(cmd.command) : cmd.command };
+        if (cmd.name !== undefined) out.name = cmd.name;
+        if (cmd.env !== undefined) out.env = cmd.env;
+        if (cmd.workdir !== undefined) out.workdir = cmd.workdir;
+        if (cmd.timeoutSeconds !== undefined) out.timeout_sec = cmd.timeoutSeconds;
+        if (cmd.stdin !== undefined) out.stdin = toBase64(cmd.stdin);
+        return out;
+      }),
+      timeout_sec: timeoutSeconds,
+    };
+    if (options.env !== undefined) body.env = options.env;
+    if (options.workdir !== undefined) body.workdir = options.workdir;
+    if (options.maxParallel !== undefined) body.max_parallel = options.maxParallel;
+    if (options.failFast !== undefined) body.fail_fast = options.failFast;
+    if (options.tailBytes !== undefined) body.tail_bytes = options.tailBytes;
+    if (options.wait !== undefined) body.wait = options.wait;
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: `/api/v1/sandbox/instances/${enc(id)}/exec/batch`,
+      json: body,
+      timeoutMs: (BATCH_MAX_SECONDS + EXEC_MARGIN_SECONDS) * 1000,
+      ...opts(options),
+    });
+    return toBatchResult(raw);
+  }
+
+  /** Reads a batch `runBatch` started: every command as it stands, the ended ones with their output. */
+  async batch(id: string, batchId: string, options: BatchReadOptions = {}): Promise<BatchResult> {
+    const raw = await this.t.request<Raw>({
+      method: 'GET',
+      path: `/api/v1/sandbox/instances/${enc(id)}/exec/batch/${enc(batchId)}`,
+      query: { wait: options.waitSeconds, tail_bytes: options.tailBytes },
+      timeoutMs: ((options.waitSeconds ?? 0) + EXEC_MARGIN_SECONDS) * 1000,
+      ...opts(options),
+    });
+    return toBatchResult(raw);
+  }
+
+  /**
+   * Reads the output of a run started without waiting (`wait: false`, the run id an exec
+   * answered 202 with), once it ended. `finished` false: still running, read again later;
+   * `outputAvailable` false with `reason` `not_kept`: no output is kept (a waited run's went to
+   * its caller, or the retention in `outputExpiresAt` passed).
+   *
+   * With `view`, part of the output comes back in `view` instead of both streams, each line with
+   * its number (the last or first lines, a range, a search or the lines that look like errors);
+   * a view also reads a run that is still running (its output so far, `view.partial`).
+   */
+  async runOutput(runId: string, options: CallOptions & { view?: OutputViewRequest } = {}): Promise<RunOutput> {
+    const raw = await this.t.request<Raw>({
+      method: 'GET',
+      path: `/api/v1/sandbox/runs/${enc(runId)}/output`,
+      query: options.view ? viewQuery(options.view) : undefined,
+      ...opts(options),
+    });
+    return toRunOutput(raw);
   }
 
   /** Streams a run's output (Server-Sent Events), resuming after a dropped connection. */
@@ -252,6 +717,284 @@ export class Sandboxes {
     return fromBase64(String(raw.content ?? ''));
   }
 
+  /** Reads a UTF-8 text file from the sandbox as a string (a file that is not valid UTF-8 throws). */
+  async readText(id: string, path: string, options: CallOptions = {}): Promise<string> {
+    return new TextDecoder('utf-8', { fatal: true }).decode(await this.readFile(id, path, options));
+  }
+
+  /**
+   * Starts a shell line in the background and returns at once with its `processId`. Read its
+   * output with `processLogs`, stop it with `killProcess`, wait for a port with `waitForPort`. The
+   * process, its log and its exit code live in the sandbox and go with it.
+   */
+  async startProcess(
+    id: string,
+    command: string,
+    options: CallOptions & { workdir?: string; env?: Record<string, string> } = {},
+  ): Promise<{ processId: string; pid: number }> {
+    const processId = `p${randomHex(4)}`;
+    const out = await this.shell(id, PROCESS_START_SCRIPT, [processId, options.workdir ?? '', command], options, options.env);
+    return { processId, pid: Number.parseInt(out.trim(), 10) || 0 };
+  }
+
+  /** The background processes of the sandbox with their state (`running`, `exited` with `exitCode`, or `lost`). */
+  async listProcesses(id: string, options: CallOptions = {}): Promise<ProcessInfo[]> {
+    const out = await this.shell(id, PROCESS_LIST_SCRIPT, [], options);
+    const procs: ProcessInfo[] = [];
+    let now = 0;
+    for (const line of out.split('\n')) {
+      if (line.startsWith('now ')) {
+        now = Number.parseInt(line.slice(4), 10) || 0;
+        continue;
+      }
+      const f = line.split('\t');
+      if (f.length < 5) continue;
+      const info: ProcessInfo = { processId: f[0]!, state: f[1] as ProcessInfo['state'], command: f[4]!.trim() };
+      if (f[2] !== '') info.exitCode = Number.parseInt(f[2]!, 10);
+      if (f[3] !== '') info.pid = Number.parseInt(f[3]!, 10);
+      if (f.length >= 9) {
+        const started = Number.parseInt(f[5]!, 10) || 0;
+        const ended = Number.parseInt(f[6]!, 10) || 0;
+        if (started > 0) {
+          info.startedAt = started;
+          if (ended > 0) info.endedAt = ended;
+          const end = ended || (info.state === 'running' ? now : 0);
+          if (end >= started && end > 0) info.durationSeconds = end - started;
+        }
+        const last = f.slice(8).join(' ').trim();
+        if (last !== '') info.lastLine = last;
+      }
+      procs.push(info);
+    }
+    procs.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+    return procs;
+  }
+
+  /**
+   * Reads a process's output. With `offset` it reads from that byte and `nextOffset` is where to
+   * continue; without it, the last `tailBytes` (default 8192, at most 65536).
+   */
+  async processLogs(
+    id: string,
+    processId: string,
+    options: CallOptions & { offset?: number; tailBytes?: number } = {},
+  ): Promise<ProcessLogs> {
+    const limit = Math.min(Math.max(options.tailBytes ?? 8192, 1), 65536);
+    const offset = options.offset ?? -1;
+    const out = await this.shell(id, PROCESS_LOGS_SCRIPT, [processId, String(offset), String(limit)], options);
+    const first = out.indexOf('\n');
+    const second = out.indexOf('\n', first + 1);
+    const size = Number.parseInt(out.slice(0, first), 10) || 0;
+    let state = out.slice(first + 1, second).trim();
+    let exitCode: number | undefined;
+    if (state.startsWith('exited ')) {
+      exitCode = Number.parseInt(state.slice('exited '.length), 10);
+      state = 'exited';
+    }
+    const text = out.slice(second + 1);
+    const result: ProcessLogs = {
+      processId,
+      state: state as ProcessLogs['state'],
+      text,
+      nextOffset: offset < 0 ? size : offset + text.length,
+      logBytes: size,
+    };
+    if (exitCode !== undefined) result.exitCode = exitCode;
+    return result;
+  }
+
+  /** Stops a background process (SIGTERM, or SIGKILL with `force`). Returns false when it was not running. */
+  async killProcess(id: string, processId: string, options: CallOptions & { force?: boolean } = {}): Promise<boolean> {
+    const out = await this.shell(id, PROCESS_KILL_SCRIPT, [processId, options.force ? 'KILL' : 'TERM'], options);
+    return out.trim() === 'signalled';
+  }
+
+  /** Waits until a TCP port listens in the sandbox (default 30 s, at most 120). Returns whether it did. */
+  async waitForPort(id: string, port: number, options: CallOptions & { timeoutSeconds?: number } = {}): Promise<boolean> {
+    const wait = Math.min(Math.max(options.timeoutSeconds ?? 30, 1), 120);
+    const result = await this.run(id, ['sh', '-c', PROCESS_WAIT_PORT_SCRIPT, 'sh', String(port), String(wait)], {
+      timeoutSeconds: wait + 15,
+      ...opts(options),
+    });
+    return result.exitCode === 0 && result.stdout.trim() === 'ready';
+  }
+
+  /**
+   * A finished run's output read as test results (https://sandscale.dev/docs/reference/api/sandboxes): `go test -json`
+   * prints its report. The counts and every failed test with its file, line and message.
+   */
+  async runTestResults(runId: string, options: CallOptions & { format?: TestReportFormat } = {}): Promise<TestResults> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/runs/${enc(runId)}/test-results`, query: { format: options.format }, ...opts(options) });
+    return toTestResults(raw);
+  }
+
+  /** A report file the sandbox wrote (JUnit XML, pytest or Jest/Vitest JSON, go test -json) read as test results. */
+  async testResults(id: string, path: string, options: CallOptions & { format?: TestReportFormat } = {}): Promise<TestResults> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/instances/${enc(id)}/test-results`, query: { path, format: options.format }, ...opts(options) });
+    return toTestResults(raw);
+  }
+
+  /**
+   * Lets the sandbox reach a repository through the organization's SCM connection
+   * (https://sandscale.dev/docs/reference/api/sandboxes): the answer's `cloneUrl` works inside the sandbox, with no token in
+   * it, and `gitConfig` points the repository's usual URL at it.
+   */
+  async gitGrant(id: string, repository: string, options: CallOptions & { connectionId?: string } = {}): Promise<SandboxGitGrant> {
+    const json: Raw = { repository };
+    if (options.connectionId !== undefined) json.connection_id = options.connectionId;
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/git/repositories`, json, ...opts(options) });
+    return toGitGrant(raw);
+  }
+
+  /**
+   * Clones a repository into the sandbox through a source connection (https://sandscale.dev/docs/reference/api/sandboxes):
+   * grants it, points git's usual URL at the grant (`git config --global ... insteadOf`) and runs
+   * `git clone`. No token enters the sandbox. The clone's exit code and error output are returned;
+   * 0 is success.
+   */
+  async gitClone(
+    id: string,
+    repository: string,
+    options: CallOptions & { connectionId?: string; dir?: string } = {},
+  ): Promise<{ grant: SandboxGitGrant; exitCode: number; stderr: string }> {
+    const grant = await this.gitGrant(id, repository, options);
+    for (const line of grant.gitConfig) {
+      const at = line.lastIndexOf('.insteadOf=');
+      if (at < 0) continue;
+      await this.run(id, ['git', 'config', '--global', '--add', line.slice(0, at + '.insteadOf'.length), line.slice(at + '.insteadOf='.length)]);
+    }
+    const dir = options.dir ?? repository.split('/').pop() ?? 'repo';
+    const res = await this.run(id, ['git', 'clone', grant.cloneUrl, dir], { timeoutSeconds: 600 });
+    return { grant, exitCode: res.exitCode, stderr: res.stderr };
+  }
+
+  /** The sandbox's repository grants. */
+  async gitGrants(id: string, options: CallOptions = {}): Promise<SandboxGitGrant[]> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/instances/${enc(id)}/git/repositories`, ...opts(options) });
+    return Array.isArray(raw.repositories) ? raw.repositories.map((g) => toGitGrant((g ?? {}) as Raw)) : [];
+  }
+
+  /** Ends a repository grant. */
+  async gitEndGrant(id: string, grantId: string, options: CallOptions = {}): Promise<void> {
+    await this.t.request<Raw>({ method: 'DELETE', path: `/api/v1/sandbox/instances/${enc(id)}/git/repositories/${enc(grantId)}`, ...opts(options) });
+  }
+
+  /** Opens a pull request from a branch the sandbox pushed, through write mode. */
+  async gitPullRequest(id: string, grantId: string, branch: string, title: string, options: CallOptions & { body?: string; base?: string } = {}): Promise<Raw> {
+    const json: Raw = { grant_id: grantId, branch, title };
+    if (options.body !== undefined) json.body = options.body;
+    if (options.base !== undefined) json.base = options.base;
+    return this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/git/pull-requests`, json, ...opts(options) });
+  }
+
+  /**
+   * The organization's source connections (https://sandscale.dev/docs/reference/api/sandboxes): which
+   * repositories sandboxes may be granted with `gitGrant`, never a credential. Connecting and
+   * changing them is a person's in the console.
+   */
+  async sources(options: CallOptions = {}): Promise<Source[]> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: '/api/v1/sandbox/sources', ...opts(options) });
+    return Array.isArray(raw.sources) ? raw.sources.map((s) => toSource((s ?? {}) as Raw)) : [];
+  }
+
+  /** The repositories sandboxes may be granted through one source connection. */
+  async sourceRepositories(sourceId: string, options: CallOptions = {}): Promise<string[]> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/sources/${enc(sourceId)}/repositories`, ...opts(options) });
+    return Array.isArray(raw.repositories) ? raw.repositories.map((r) => String(((r ?? {}) as Raw).repository ?? '')).filter((r) => r !== '') : [];
+  }
+
+  /**
+   * Starts an interactive session (https://sandscale.dev/docs/reference/api/sandboxes): a shell, or `command`, kept by the
+   * sandbox between calls, its standard input open, on a terminal with `pty`.
+   */
+  async startSession(id: string, options: StartSessionOptions = {}): Promise<SessionInfo> {
+    const body: Raw = {};
+    if (options.command !== undefined) body.command = typeof options.command === 'string' ? shellCommand(options.command) : options.command;
+    if (options.pty) body.pty = true;
+    if (options.rows !== undefined) body.rows = options.rows;
+    if (options.cols !== undefined) body.cols = options.cols;
+    if (options.env !== undefined) body.env = options.env;
+    if (options.workdir !== undefined) body.workdir = options.workdir;
+    if (options.timeoutSeconds !== undefined) body.timeout_sec = options.timeoutSeconds;
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/sessions`, json: body, ...opts(options) });
+    return toSessionInfo(raw);
+  }
+
+  /** Writes to a session's standard input; `eof` closes it afterwards. */
+  async sendSessionInput(id: string, sessionId: string, data: string | Uint8Array, options: CallOptions & { eof?: boolean } = {}): Promise<SessionInfo> {
+    const json: Raw = typeof data === 'string' ? { data } : { data_base64: toBase64(data) };
+    if (options.eof) json.eof = true;
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/sessions/${enc(sessionId)}/input`, json, ...opts(options) });
+    return toSessionInfo(raw);
+  }
+
+  /** Reads a session's output from `offset`, waiting up to `waitSeconds` (at most 20); pass `next` on. */
+  async readSession(id: string, sessionId: string, options: CallOptions & { offset?: number; waitSeconds?: number; maxBytes?: number } = {}): Promise<SessionOutput> {
+    const raw = await this.t.request<Raw>({
+      method: 'GET',
+      path: `/api/v1/sandbox/instances/${enc(id)}/sessions/${enc(sessionId)}`,
+      query: { offset: options.offset, wait: options.waitSeconds, max_bytes: options.maxBytes },
+      timeoutMs: ((options.waitSeconds ?? 0) + 30) * 1000,
+      ...opts(options),
+    });
+    return {
+      session: toSessionInfo((raw.session ?? {}) as Raw),
+      offset: Number(raw.offset ?? 0),
+      next: Number(raw.next ?? 0),
+      stdout: String(raw.stdout ?? ''),
+      stderr: String(raw.stderr ?? ''),
+      truncated: raw.truncated === true,
+      more: raw.more === true,
+    };
+  }
+
+  /** Resizes a session's terminal. */
+  async resizeSession(id: string, sessionId: string, rows: number, cols: number, options: CallOptions = {}): Promise<SessionInfo> {
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/sessions/${enc(sessionId)}/resize`, json: { rows, cols }, ...opts(options) });
+    return toSessionInfo(raw);
+  }
+
+  /** Signals a session's process (SIGKILL by default; SIGINT, SIGTERM, SIGHUP and others). */
+  async signalSession(id: string, sessionId: string, signal = 'SIGKILL', options: CallOptions = {}): Promise<SessionInfo> {
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/sessions/${enc(sessionId)}/signal`, json: { signal }, ...opts(options) });
+    return toSessionInfo(raw);
+  }
+
+  /** Kills a session if it runs and forgets it. */
+  async closeSession(id: string, sessionId: string, options: CallOptions = {}): Promise<void> {
+    await this.t.request<Raw>({ method: 'DELETE', path: `/api/v1/sandbox/instances/${enc(id)}/sessions/${enc(sessionId)}`, ...opts(options) });
+  }
+
+  /** The sandbox's sessions: running ones, and those that ended in the last 10 minutes. */
+  async listSessions(id: string, options: CallOptions = {}): Promise<SessionInfo[]> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/instances/${enc(id)}/sessions`, ...opts(options) });
+    return Array.isArray(raw.sessions) ? raw.sessions.map((s) => toSessionInfo((s ?? {}) as Raw)) : [];
+  }
+
+  /**
+   * A single-use ticket for a session's live WebSocket, for a browser page that holds no token:
+   * call it from your server with the person's own sign-in session, then the page opens
+   * `wss://<api host>` + `path` offering `subprotocols` within 30 seconds (https://sandscale.dev/docs/reference/api/sandboxes).
+   */
+  async sessionTicket(id: string, sessionId: string, origin: string, options: CallOptions = {}): Promise<SessionTicket> {
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/sessions/${enc(sessionId)}/tickets`, json: { origin }, ...opts(options) });
+    return {
+      ticket: String(raw.ticket ?? ''),
+      expiresAt: date(raw.expires_at),
+      path: String(raw.path ?? ''),
+      subprotocols: Array.isArray(raw.subprotocols) ? raw.subprotocols.map(String) : [],
+    };
+  }
+
+  private async shell(id: string, script: string, args: string[], options: CallOptions, env?: Record<string, string>): Promise<string> {
+    const result = await this.run(id, ['sh', '-c', script, 'sh', ...args], { timeoutSeconds: 60, env, ...opts(options) });
+    if (result.exitCode !== 0) {
+      const line = result.stderr.trim().split('\n')[0] ?? '';
+      throw new SandscaleError(422, 'process_failed', `${line || 'the command failed'} (exit ${result.exitCode})`);
+    }
+    return result.stdout;
+  }
+
   async listFiles(id: string, path: string, options: CallOptions = {}): Promise<FileEntry[]> {
     const raw = await this.files(id, path, options);
     if (raw.type !== 'dir') throw new SandscaleError(400, 'not_a_directory', `${path} is not a directory`);
@@ -265,7 +1008,61 @@ export class Sandboxes {
   }
 
   /**
-   * Opens a TCP port of the running sandbox to you alone, through Keystone, within the
+   * Attaches a persistent volume at `mountPath` (read-write unless `mode: 'ro'`). One sandbox at a
+   * time may hold a volume read-write (409 volume_writer_attached otherwise).
+   */
+  async attachVolume(id: string, options: AttachVolumeOptions): Promise<VolumeAttachment> {
+    const json: Raw = { volume_id: options.volumeId, mount_path: options.mountPath, mode: options.mode ?? 'rw' };
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/volumes`, json, ...opts(options) });
+    return toAttachment(raw);
+  }
+
+  /** The volumes attached to the sandbox. */
+  async listAttachments(id: string, options: CallOptions = {}): Promise<VolumeAttachment[]> {
+    const raw = await this.t.request<{ data?: Raw[] }>({ method: 'GET', path: `/api/v1/sandbox/instances/${enc(id)}/volumes`, ...opts(options) });
+    return (raw.data ?? []).map(toAttachment);
+  }
+
+  /**
+   * Writes a read-write attachment's contents back as the volume's next version (409
+   * volume_read_only for a read-only attachment).
+   */
+  async commitVolume(id: string, volumeId: string, options: CallOptions = {}): Promise<Volume> {
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: `/api/v1/sandbox/instances/${enc(id)}/volumes/${enc(volumeId)}/commit`,
+      ...opts(options),
+    });
+    return toVolume(raw, this.t.regionOf(options.region));
+  }
+
+  /** Detaches a volume; a read-write attachment is committed first unless `commit: false`. */
+  async detachVolume(id: string, volumeId: string, options: DetachVolumeOptions = {}): Promise<void> {
+    await this.t.request({
+      method: 'DELETE',
+      path: `/api/v1/sandbox/instances/${enc(id)}/volumes/${enc(volumeId)}`,
+      query: { commit: options.commit === false ? 'false' : undefined },
+      ...opts(options),
+    });
+  }
+
+  /**
+   * Restores the organization's dependency cache for the lockfile into the sandbox. The server
+   * reads the lockfile in the sandbox and computes the key; `hit` says whether one was restored.
+   */
+  async restoreCache(id: string, options: CacheOptions): Promise<CacheResult> {
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/caches/restore`, json: cacheBody(options), ...opts(options) });
+    return toCacheResult(raw);
+  }
+
+  /** Saves the sandbox's dependency directory as the lockfile's cache; an existing entry is never overwritten (`exists`). */
+  async saveCache(id: string, options: CacheOptions): Promise<CacheResult> {
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/caches/save`, json: cacheBody(options), ...opts(options) });
+    return toCacheResult(raw);
+  }
+
+  /**
+   * Opens a TCP port of the running sandbox to you alone, through Sandscale, within the
    * organization's port policy. Nothing is exposed to the internet: connect through the
    * exposure's `connectPath` (WebSocket) or share it with `createPreviewLink`. Calling it again
    * for a port you already exposed returns that exposure.
@@ -288,7 +1085,11 @@ export class Sandboxes {
     await this.t.request({ method: 'DELETE', path: `/api/v1/sandbox/instances/${enc(id)}/ports/${enc(String(port))}`, ...opts(options) });
   }
 
-  /** Shares your exposure of `port` (its id or port number) as a URL on the preview domain. */
+  /**
+   * Shares your exposure of `port` (its id or port number) as a URL on the preview domain. A
+   * `team` link opens for members of the organization after they sign in; `public` only where
+   * `previewVisibilities` offers it (otherwise `public_preview_unavailable`: not available yet).
+   */
   async createPreviewLink(id: string, port: string | number, options: CreatePreviewLinkOptions): Promise<PreviewLink> {
     const json: Raw = { visibility: options.visibility };
     if (options.ttlSeconds !== undefined) json.ttl_seconds = options.ttlSeconds;
@@ -305,6 +1106,12 @@ export class Sandboxes {
   async listPreviewLinks(id: string, options: CallOptions = {}): Promise<PreviewLink[]> {
     const raw = await this.t.request<{ preview_links?: Raw[] }>({ method: 'GET', path: `/api/v1/sandbox/instances/${enc(id)}/preview-links`, ...opts(options) });
     return (raw.preview_links ?? []).map((l) => toPreviewLink(l, this.t.regionOf(options.region)));
+  }
+
+  /** The visibilities a new preview link may have here: `['team']` while public links are not available yet. */
+  async previewVisibilities(id: string, options: CallOptions = {}): Promise<string[]> {
+    const raw = await this.t.request<{ visibilities?: string[] }>({ method: 'GET', path: `/api/v1/sandbox/instances/${enc(id)}/preview-links`, ...opts(options) });
+    return raw.visibilities ?? ['team'];
   }
 
   /** Revokes a preview link; its sessions end with it. */
@@ -373,8 +1180,14 @@ export async function listAcrossRegions<T>(
   return out;
 }
 
-export function opts(o: CallOptions): { region?: Region; signal?: AbortSignal } {
-  return { region: o.region, signal: o.signal };
+function cacheBody(options: CacheOptions): Raw {
+  const json: Raw = { ecosystem: options.ecosystem, lockfile: options.lockfile };
+  if (options.path !== undefined) json.path = options.path;
+  return json;
+}
+
+export function opts(o: CallOptions): { region?: Region; signal?: AbortSignal; approvalId?: string } {
+  return { region: o.region, signal: o.signal, approvalId: o.approvalId };
 }
 
 export function date(v: unknown): Date | undefined {
@@ -388,11 +1201,16 @@ function toSandbox(raw: Raw, region: Region | undefined): Sandbox {
     status: String(raw.status ?? ''),
     name: raw.name as string | undefined,
     templateId: (raw.template_id as string) || undefined,
+    template: (raw.template as string) || undefined,
+    image: (raw.image as string) || undefined,
     cpuCount: raw.cpu_count as number | undefined,
     memoryMb: raw.mem_mb as number | undefined,
     timeoutSeconds: raw.ttl_seconds as number | undefined,
     labels: raw.labels as Record<string, string> | undefined,
+    metadata: raw.metadata as Record<string, string> | undefined,
     statusReason: raw.status_reason as string | undefined,
+    endReason: raw.end_reason as string | undefined,
+    endSummary: raw.end_summary as string | undefined,
     createdAt: date(raw.created_at),
     startedAt: date(raw.started_at),
     terminatedAt: date(raw.terminated_at),
@@ -468,6 +1286,192 @@ export interface RunEnd {
   raw: Raw;
 }
 
+function toNotices(raw: unknown): Notice[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((n): n is Raw => !!n && typeof n === 'object' && typeof (n as Raw).kind === 'string')
+    .map((n) => ({ ...n, id: String(n.id ?? n.kind), kind: String(n.kind), message: String(n.message ?? '') }) as Notice);
+}
+
+/** A view of a run's output (https://sandscale.dev/docs/reference/api/sandboxes). */
+export interface OutputViewRequest {
+  kind: 'tail' | 'head' | 'range' | 'search' | 'errors';
+  /** Default both; lines count from 1 in each stream. */
+  stream?: 'stdout' | 'stderr' | 'both';
+  /** tail and head: default 50, at most 2000. */
+  lines?: number;
+  /** range: the first and last line (at most 2000 lines). */
+  from?: number;
+  to?: number;
+  /** search: the text, or an RE2 regular expression with `regex`. */
+  pattern?: string;
+  regex?: boolean;
+  ignoreCase?: boolean;
+  /** search and errors: lines before and after each match (at most 20). */
+  context?: number;
+  maxMatches?: number;
+}
+
+/** One numbered line of a view. */
+export interface OutputLine {
+  stream: string;
+  n: number;
+  text: string;
+  match?: boolean;
+  /** errors: the kind of error line (`go_compile`, `python_traceback`, ...). */
+  rule?: string;
+  cutBytes?: number;
+}
+
+/** A view's answer. */
+export interface OutputView {
+  kind: string;
+  stream: string;
+  lines: OutputLine[];
+  totalLines: { stdout: number; stderr: number };
+  /** search and errors: every match of the output, also the ones not answered. */
+  matchCount?: number;
+  rules?: string[];
+  truncated: boolean;
+  truncatedReason?: string;
+  /** The run is still running: its output so far. */
+  partial?: boolean;
+  /** A running run's start is no longer held: lines count from the oldest held line. */
+  numberedFromWindow?: boolean;
+}
+
+function viewQuery(v: OutputViewRequest): Record<string, string | number | boolean | undefined> {
+  return {
+    view: v.kind,
+    stream: v.stream,
+    lines: v.lines,
+    from: v.from,
+    to: v.to,
+    pattern: v.pattern,
+    regex: v.regex,
+    ignore_case: v.ignoreCase,
+    context: v.context,
+    max_matches: v.maxMatches,
+  };
+}
+
+function toOutputView(raw: unknown): OutputView | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const v = raw as Raw;
+  const totals = (v.total_lines ?? {}) as Raw;
+  const lines = Array.isArray(v.lines) ? (v.lines as Raw[]) : [];
+  return {
+    kind: String(v.kind ?? ''),
+    stream: String(v.stream ?? ''),
+    lines: lines.map((l) => ({
+      stream: String(l.stream ?? ''),
+      n: typeof l.n === 'number' ? l.n : 0,
+      text: String(l.text ?? ''),
+      match: l.match === true ? true : undefined,
+      rule: typeof l.rule === 'string' && l.rule !== '' ? l.rule : undefined,
+      cutBytes: typeof l.cut_bytes === 'number' ? l.cut_bytes : undefined,
+    })),
+    totalLines: {
+      stdout: typeof totals.stdout === 'number' ? totals.stdout : 0,
+      stderr: typeof totals.stderr === 'number' ? totals.stderr : 0,
+    },
+    matchCount: typeof v.match_count === 'number' ? v.match_count : undefined,
+    rules: Array.isArray(v.rules) ? v.rules.map(String) : undefined,
+    truncated: v.truncated === true,
+    truncatedReason: typeof v.truncated_reason === 'string' && v.truncated_reason !== '' ? v.truncated_reason : undefined,
+    partial: v.partial === true ? true : undefined,
+    numberedFromWindow: v.numbered_from_window === true ? true : undefined,
+  };
+}
+
+/** A run's kept output (`Sandboxes.runOutput`). */
+export interface RunOutput {
+  runId: string;
+  instanceId: string;
+  status: string;
+  exitCode?: number;
+  finished: boolean;
+  oomKilled: boolean;
+  timedOut: boolean;
+  outputAvailable: boolean;
+  stdout: string;
+  stderr: string;
+  /** Why the sandbox could not run the command, or why its output was withheld. */
+  error?: string;
+  outputExpiresAt?: Date;
+  /** `running` or `not_kept` when there is no output. */
+  reason?: string;
+  /** What about the finished run needs attention (empty when nothing does). */
+  notices: Notice[];
+  /** The view asked for; stdout and stderr are then empty. */
+  view?: OutputView;
+  raw: Raw;
+}
+
+function toBatchResult(raw: Raw): BatchResult {
+  const list = (v: unknown): Raw[] => (Array.isArray(v) ? v.map((x) => (x ?? {}) as Raw) : []);
+  const opt = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
+  return {
+    batchId: String(raw.batch_id ?? ''),
+    instanceId: String(raw.instance_id ?? ''),
+    finished: raw.finished === true,
+    parallel: Number(raw.parallel ?? 0),
+    total: Number(raw.total ?? 0),
+    succeeded: Number(raw.succeeded ?? 0),
+    failed: Number(raw.failed ?? 0),
+    notStarted: Number(raw.not_started ?? 0),
+    running: Number(raw.running ?? 0),
+    queued: Number(raw.queued ?? 0),
+    results: list(raw.results).map((r) => ({
+      index: Number(r.index ?? 0),
+      name: opt(r.name),
+      runId: String(r.run_id ?? ''),
+      status: String(r.status ?? ''),
+      finished: r.finished === true,
+      exitCode: typeof r.exit_code === 'number' ? r.exit_code : undefined,
+      durationMs: Number(r.duration_ms ?? 0),
+      oomKilled: r.oom_killed === true,
+      timedOut: r.timed_out === true,
+      outputAvailable: r.output_available === true,
+      stdout: String(r.stdout ?? ''),
+      stderr: String(r.stderr ?? ''),
+      stdoutTruncated: r.stdout_truncated === true,
+      stderrTruncated: r.stderr_truncated === true,
+      error: opt(r.error),
+      reason: opt(r.reason),
+    })),
+    notices: list(raw.notices).map((n) => ({
+      id: String(n.id ?? ''),
+      kind: String(n.kind ?? ''),
+      severity: String(n.severity ?? 'info'),
+      message: String(n.message ?? ''),
+      command: opt(n.command),
+      url: opt(n.url),
+    })),
+  };
+}
+
+function toRunOutput(raw: Raw): RunOutput {
+  return {
+    runId: String(raw.run_id ?? ''),
+    instanceId: String(raw.instance_id ?? ''),
+    status: String(raw.status ?? ''),
+    exitCode: typeof raw.exit_code === 'number' ? raw.exit_code : undefined,
+    finished: raw.finished === true,
+    oomKilled: raw.oom_killed === true,
+    timedOut: raw.timed_out === true,
+    outputAvailable: raw.output_available === true,
+    stdout: String(raw.stdout ?? ''),
+    stderr: String(raw.stderr ?? ''),
+    error: typeof raw.error === 'string' && raw.error !== '' ? raw.error : undefined,
+    outputExpiresAt: date(raw.output_expires_at),
+    reason: typeof raw.reason === 'string' && raw.reason !== '' ? raw.reason : undefined,
+    notices: toNotices(raw.notices),
+    view: toOutputView(raw.view),
+    raw,
+  };
+}
+
 function toRunEnd(runId: string, raw: Raw): RunEnd {
   return {
     runId: typeof raw.run_id === 'string' ? raw.run_id : runId,
@@ -488,8 +1492,18 @@ function toRunResult(raw: Raw, stdout: string, stderr: string, streamed: boolean
     durationMs: Number(raw.duration_ms ?? 0),
     oomKilled: raw.oom_killed === true || raw.status === 'oom_killed',
     timedOut: raw.timed_out === true || raw.status === 'timed_out',
+    error: typeof raw.error === 'string' && raw.error !== '' ? raw.error : undefined,
     streamed,
+    notices: noticesOf(raw.notices),
   };
+}
+
+/** The notices of an answer (https://sandscale.dev/docs/reference/api/sandboxes); entries without a kind are left out. */
+export function noticesOf(raw: unknown): Notice[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((n): n is Raw => !!n && typeof n === 'object' && typeof (n as Raw).kind === 'string')
+    .map((n) => ({ ...n, id: String(n.id ?? n.kind), kind: String(n.kind), severity: String(n.severity ?? 'info'), message: String(n.message ?? '') }) as Notice);
 }
 
 export function toSnapshot(raw: Raw, region: Region | undefined): Snapshot {
@@ -563,4 +1577,253 @@ function toBase64(data: Uint8Array | string): string {
 
 function fromBase64(value: string): Uint8Array {
   return Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
+}
+
+/** A single-use ticket for a session's live WebSocket. */
+export interface SessionTicket {
+  ticket: string;
+  expiresAt?: Date;
+  /** The WebSocket route on the API origin. */
+  path: string;
+  /** What the page offers, in this order. */
+  subprotocols: string[];
+}
+
+/** A test report format. */
+export type TestReportFormat = 'go_test_json' | 'junit_xml' | 'pytest_json' | 'jest_json';
+
+/** One failed test. */
+export interface TestFailure {
+  name: string;
+  suite?: string;
+  file?: string;
+  line?: number;
+  message: string;
+  output?: string;
+}
+
+/** A test report read as data. */
+export interface TestResults {
+  format: TestReportFormat;
+  total: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  durationMs: number;
+  failures: TestFailure[];
+  truncated: boolean;
+}
+
+function toTestResults(raw: Raw): TestResults {
+  const opt = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
+  const failures = Array.isArray(raw.failures) ? raw.failures.map((x) => (x ?? {}) as Raw) : [];
+  return {
+    format: String(raw.format ?? '') as TestReportFormat,
+    total: Number(raw.total ?? 0),
+    passed: Number(raw.passed ?? 0),
+    failed: Number(raw.failed ?? 0),
+    skipped: Number(raw.skipped ?? 0),
+    durationMs: Number(raw.duration_ms ?? 0),
+    failures: failures.map((f) => ({
+      name: String(f.name ?? ''),
+      suite: opt(f.suite),
+      file: opt(f.file),
+      line: typeof f.line === 'number' ? f.line : undefined,
+      message: String(f.message ?? ''),
+      output: opt(f.output),
+    })),
+    truncated: raw.truncated === true,
+  };
+}
+
+/** A repository a sandbox reaches through the organization's SCM connection. */
+export interface SandboxGitGrant {
+  grantId: string;
+  repository: string;
+  mode: 'read' | 'read_write';
+  cloneUrl: string;
+  gitConfig: string[];
+  branchPrefix?: string;
+  branches: string[];
+  endedAt?: string;
+}
+
+function toGitGrant(raw: Raw): SandboxGitGrant {
+  return {
+    grantId: String(raw.grant_id ?? ''),
+    repository: String(raw.repository ?? ''),
+    mode: raw.mode === 'read_write' ? 'read_write' : 'read',
+    cloneUrl: String(raw.clone_url ?? ''),
+    gitConfig: Array.isArray(raw.git_config) ? raw.git_config.map(String) : [],
+    branchPrefix: typeof raw.branch_prefix === 'string' && raw.branch_prefix !== '' ? raw.branch_prefix : undefined,
+    branches: Array.isArray(raw.branches) ? raw.branches.map(String) : [],
+    endedAt: typeof raw.ended_at === 'string' ? raw.ended_at : undefined,
+  };
+}
+
+/** A source connection of a Sandscale organization. It never carries a credential. */
+export interface Source {
+  id: string;
+  provider: string;
+  name: string;
+  host: string;
+  enabled: boolean;
+  sandboxGit: 'off' | 'read' | 'read_write';
+  repositories: number;
+  branchPrefix?: string;
+  serves: boolean;
+}
+
+function toSource(raw: Raw): Source {
+  const mode = raw.sandbox_git === 'read' || raw.sandbox_git === 'read_write' ? raw.sandbox_git : 'off';
+  return {
+    id: String(raw.id ?? ''),
+    provider: String(raw.provider ?? ''),
+    name: String(raw.name ?? ''),
+    host: String(raw.host ?? ''),
+    enabled: raw.enabled === true,
+    sandboxGit: mode,
+    repositories: typeof raw.repositories === 'number' ? raw.repositories : 0,
+    branchPrefix: typeof raw.branch_prefix === 'string' && raw.branch_prefix !== '' ? raw.branch_prefix : undefined,
+    serves: raw.serves === true,
+  };
+}
+
+/** Options of `startSession`. */
+export interface StartSessionOptions extends CallOptions {
+  command?: string[] | string;
+  pty?: boolean;
+  rows?: number;
+  cols?: number;
+  env?: Record<string, string>;
+  workdir?: string;
+  timeoutSeconds?: number;
+}
+
+/** An interactive session of a sandbox. */
+export interface SessionInfo {
+  sessionId: string;
+  pid: number;
+  pty: boolean;
+  running: boolean;
+  exitCode?: number;
+  killed: boolean;
+  stdinOpen: boolean;
+  startedAt: string;
+  outputBytes: number;
+  keptFrom: number;
+}
+
+/** A read of a session: its output from `offset` to `next`. */
+export interface SessionOutput {
+  session: SessionInfo;
+  offset: number;
+  next: number;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  more: boolean;
+}
+
+function toSessionInfo(raw: Raw): SessionInfo {
+  return {
+    sessionId: String(raw.session_id ?? ''),
+    pid: Number(raw.pid ?? 0),
+    pty: raw.pty === true,
+    running: raw.running === true,
+    exitCode: typeof raw.exit_code === 'number' ? raw.exit_code : undefined,
+    killed: raw.killed === true,
+    stdinOpen: raw.stdin_open === true,
+    startedAt: String(raw.started_at ?? ''),
+    outputBytes: Number(raw.output_bytes ?? 0),
+    keptFrom: Number(raw.kept_from ?? 0),
+  };
+}
+
+function toFork(raw: Raw, region: Region | undefined): Fork {
+  const children = Array.isArray(raw.children) ? (raw.children as Raw[]) : [];
+  return {
+    id: String(raw.id),
+    parentId: String(raw.parent_id ?? ''),
+    status: String(raw.status ?? ''),
+    requested: Number(raw.requested ?? 0),
+    started: Number(raw.started ?? 0),
+    children: children.map((c) => ({ id: String(c.id), status: String(c.status ?? ''), error: (c.error as string) || undefined })),
+    forUser: raw.for_user && typeof raw.for_user === 'object' ? { userId: String((raw.for_user as Raw).user_id ?? ''), label: String((raw.for_user as Raw).label ?? '') } : undefined,
+    parentStoppedMs: typeof raw.parent_stopped_ms === 'number' ? raw.parent_stopped_ms : undefined,
+    notices: (Array.isArray(raw.notices) ? (raw.notices as Raw[]) : []).map((n) => ({ code: String(n.code ?? ''), message: String(n.message ?? '') })),
+    createdAt: date(raw.created_at),
+    region,
+    raw,
+  };
+}
+
+function toFileInfo(raw: Raw): FileInfo {
+  return {
+    name: String(raw.name ?? ''),
+    path: String(raw.path ?? ''),
+    type: String(raw.type ?? 'other'),
+    size: Number(raw.size_bytes ?? 0),
+    mode: (raw.mode as string) || undefined,
+    modifiedAt: date(raw.modified_at),
+    symlinkTarget: (raw.symlink_target as string) || undefined,
+  };
+}
+
+/** A ustar archive of `files`, their paths relative to `dir` (absolute paths must be below it). */
+export function tarArchive(files: WriteEntry[], dir: string): Uint8Array {
+  const base = dir.endsWith('/') ? dir : `${dir}/`;
+  const enc8 = new TextEncoder();
+  const parts: Uint8Array[] = [];
+  for (const f of files) {
+    let name = f.path;
+    if (name.startsWith('/')) {
+      if (!name.startsWith(base)) throw new SandscaleError(400, 'invalid_request', `${f.path} is not below ${dir}; write it with files.write or pass dir`);
+      name = name.slice(base.length);
+    }
+    if (!name || name.split('/').some((s) => s === '..' || s === '')) {
+      throw new SandscaleError(400, 'invalid_request', `${f.path}: name a file below ${dir} without ".." or empty segments`);
+    }
+    const data = typeof f.data === 'string' ? enc8.encode(f.data) : f.data;
+    const header = new Uint8Array(512);
+    const put = (s: string, off: number, len: number) => header.set(enc8.encode(s).subarray(0, len), off);
+    let prefix = '';
+    let short = name;
+    if (enc8.encode(name).length > 100) {
+      const cut = name.lastIndexOf('/', 155);
+      if (cut <= 0 || enc8.encode(name.slice(cut + 1)).length > 100) throw new SandscaleError(400, 'invalid_request', `${f.path}: the path is too long for one archive entry`);
+      prefix = name.slice(0, cut);
+      short = name.slice(cut + 1);
+    }
+    put(short, 0, 100);
+    put(`${(f.mode ?? '0644').replace(/^0?/, '0').padStart(7, '0')}\0`, 100, 8);
+    put('0000000\0', 108, 8);
+    put('0000000\0', 116, 8);
+    put(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 12);
+    put(`${Math.floor(Date.now() / 1000).toString(8).padStart(11, '0')}\0`, 136, 12);
+    put('        ', 148, 8);
+    header[156] = 0x30;
+    put('ustar\0', 257, 6);
+    put('00', 263, 2);
+    put(prefix, 345, 155);
+    let sum = 0;
+    for (const b of header) sum += b;
+    put(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8);
+    parts.push(header, data);
+    const pad = (512 - (data.length % 512)) % 512;
+    if (pad) parts.push(new Uint8Array(pad));
+  }
+  parts.push(new Uint8Array(1024));
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+async function gzip(data: Uint8Array): Promise<Uint8Array> {
+  const stream = new Blob([data as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new CompressionStream('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
 }

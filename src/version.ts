@@ -1,5 +1,5 @@
 // Copyright 2026 Neural Inverse
 // SPDX-License-Identifier: Apache-2.0
 
-/** The SDK version. */
-export const VERSION = "1.0.0";
+/** The SDK's version (sdk/VERSION; written by sdk/scripts/set-version.mjs). */
+export const VERSION = "1.1.0";

@@ -2,11 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Account } from './account.js';
+import { AgentPermissions } from './agent_permissions.js';
+import { buildApi, type SandscaleApi } from './api.js';
+import { call, type GenericCallOptions } from './call.js';
+import { capabilities, type Capabilities } from './capabilities.js';
 import { AgentCloud, BuildHosts, LabHosts, Workspaces } from './compute.js';
-import { Transport, type ClientOptions } from './http.js';
+import { CodePolicyService, CodeTasks, execute, search, type ExecuteOptions, type SearchResult, type Task } from './code.js';
+import { Transport, type CallOptions, type ClientOptions } from './http.js';
+import type { RegionInfo } from './models.js';
 import { Objects } from './objects.js';
 import { Policy, Snapshots, Templates, Traces, Webhooks } from './sandbox_admin.js';
 import { Sandboxes } from './sandboxes.js';
+import { Caches, Volumes } from './volumes.js';
+import { Workstations } from './workstations.js';
 
 /**
  * The Sandscale client. Every call goes to Sandscale's public API (https://api.sandscale.dev by
@@ -19,7 +27,13 @@ import { Sandboxes } from './sandboxes.js';
  */
 export class Sandscale {
   readonly sandboxes: Sandboxes;
+  /** Persistent volumes; attach them with `sandboxes.attachVolume`. */
+  readonly volumes: Volumes;
+  /** Dependency caches; restore and save them with `sandboxes.restoreCache` and `saveCache`. */
+  readonly caches: Caches;
   readonly workspaces: Workspaces;
+  /** Workstations: Remote Desktop into one (`remoteDesktop`). */
+  readonly workstations: Workstations;
   readonly buildHosts: BuildHosts;
   /** The organization's snapshots (take one with `sandboxes.snapshot`). */
   readonly snapshots: Snapshots;
@@ -36,13 +50,27 @@ export class Sandscale {
   readonly agentCloud: AgentCloud;
   /** Billing, usage, regions and API keys. */
   readonly account: Account;
+  /** AI agent connections, what each may do, and their requests waiting for the person. */
+  readonly agentPermissions: AgentPermissions;
+  /**
+   * The typed Sandscale API: the same functions a code mode script calls
+   * (`api.sandbox.create({...})`), one per operation of the catalogue.
+   */
+  readonly api: SandscaleApi;
+  /** Code mode tasks: read one, or wait for it. */
+  readonly tasks: CodeTasks;
+  /** The organization's code mode policy: what a script must ask a person about first. */
+  readonly codePolicy: CodePolicyService;
   /** The transport, for the region and organization in use. */
   readonly transport: Transport;
 
   constructor(options: ClientOptions = {}) {
     this.transport = new Transport(options);
     this.sandboxes = new Sandboxes(this.transport);
+    this.volumes = new Volumes(this.transport);
+    this.caches = new Caches(this.transport);
     this.workspaces = new Workspaces(this.transport);
+    this.workstations = new Workstations(this.transport);
     this.buildHosts = new BuildHosts(this.transport, this.workspaces);
     this.snapshots = new Snapshots(this.transport);
     this.templates = new Templates(this.transport);
@@ -53,20 +81,101 @@ export class Sandscale {
     this.labHosts = new LabHosts(this.transport);
     this.agentCloud = new AgentCloud(this.transport);
     this.account = new Account(this.transport);
+    this.agentPermissions = new AgentPermissions(this.transport);
+    this.api = buildApi(this.transport);
+    this.tasks = new CodeTasks(this.transport);
+    this.codePolicy = new CodePolicyService(this.transport);
+  }
+
+  /**
+   * Runs a script on the server against your typed API (code mode) and waits for it: the task
+   * when it succeeded, or awaits a person's approval (unless `waitForApproval`). A failed task
+   * is thrown as a `TaskFailedError` carrying the task.
+   *
+   *     const task = await sandscale.execute('const b = await sandscale.sandbox.list({}); return b;');
+   */
+  execute(code: string, options: ExecuteOptions = {}): Promise<Task> {
+    return execute(this.transport, this.tasks, code, options);
+  }
+
+  /** Runs a search script over your typed API as data (`api.namespaces`, `api.find(words)`). */
+  search(code: string, options: CallOptions = {}): Promise<SearchResult> {
+    return search(this.transport, code, options);
+  }
+
+  /**
+   * Runs any operation of the Sandscale API by its catalogue name (`operations()` lists them with
+   * their arguments), for what the typed methods do not cover. The request comes from the
+   * generated operation table; the server decides everything else.
+   */
+  call<T = unknown>(operation: string, args: Record<string, unknown> = {}, options: GenericCallOptions = {}): Promise<T> {
+    return call<T>(this.transport, operation, args, options);
+  }
+
+  /**
+   * The regions the server lists (public), each with its status and API URL. A call that names no
+   * region goes to the organization's home region: a `421 wrong_region` answer's `region_url` is
+   * followed once and remembered (on api.sandscale.dev only Sandscale's regional APIs are followed).
+   */
+  regions(options: CallOptions = {}): Promise<RegionInfo[]> {
+    return this.account.regions(options);
+  }
+
+  /**
+   * What this account can do here now: the plan, its limits (vCPU, memory, concurrent boxes, time
+   * to live, network modes), the templates that start and what is in them, the regions and the
+   * vCPU-hour balance with the time it resets. The server decides every figure.
+   */
+  capabilities(options: CallOptions = {}): Promise<Capabilities> {
+    return capabilities(this.transport, options);
   }
 }
 
 export { Sandboxes } from './sandboxes.js';
-export type { RunEnd } from './sandboxes.js';
+export { Volumes, Caches } from './volumes.js';
+export { Workstations } from './workstations.js';
+export type { RemoteDesktopConnection, RemoteDesktopOptions } from './workstations.js';
+// The typed code mode API's table keeps its own names; `operations` and `Operation` are the generic
+// call's (`sandscale.call`).
+export { buildApi, callOperation, requestFor, findOperation, operations as apiOperations } from './api.js';
+export type { SandscaleApi, Operation as ApiOperation, OperationParam as ApiOperationParam, VaultRef } from './api.js';
+export { CodeTasks, CodePolicyService, TaskFailedError, TaskTimeoutError } from './code.js';
+export type {
+  Task,
+  TaskState,
+  TaskError,
+  TaskApiError,
+  ConsoleLine,
+  PendingApproval,
+  SearchResult,
+  CodePolicy,
+  ExecuteOptions,
+  GetTaskOptions,
+  WaitTaskOptions,
+} from './code.js';
+export type { RunEnd, RunOutput, ProcessInfo, ProcessLogs } from './sandboxes.js';
+export type { TestFailure, TestReportFormat, TestResults } from './sandboxes.js';
+export type { SandboxGitGrant, Source } from './sandboxes.js';
+export type { SessionInfo, SessionOutput, StartSessionOptions } from './sandboxes.js';
+export type { SessionTicket } from './sandboxes.js';
+export type { Capabilities, CapabilitiesUsage } from './capabilities.js';
 export { Workspaces, BuildHosts, LabHosts, AgentCloud } from './compute.js';
 export { Snapshots, Templates, Policy, Webhooks, Traces, verifyWebhookSignature } from './sandbox_admin.js';
 export { Objects } from './objects.js';
 export { Account } from './account.js';
+export { AgentPermissions } from './agent_permissions.js';
+export type { AgentApproval, AgentConnector, AgentConnectorChange, PermissionSet } from './agent_permissions.js';
+export { operations } from './call.js';
+export type { GenericCallOptions } from './call.js';
+export type { Operation, OperationParam } from './operations.gen.js';
 export { hideSecret } from './secret.js';
+export { BUILTIN_TEMPLATES } from './templates.js';
+export type { BuiltinTemplate } from './templates.js';
 export type * from './models.js';
 export type { Workspace, WorkspaceBuild, ConnectInfo, ListWorkspacesOptions, Lease, Pool, StartLeaseOptions, LeaseConnectInfo, SSHCertificate } from './compute.js';
 export { Transport, DEFAULT_BASE_URL, SANDSCALE_REGION_URLS } from './http.js';
-export type { ClientOptions, CallOptions, Region, TokenSource } from './http.js';
+export type { ClientOptions, CallOptions, Region, TokenSource, QueryValue } from './http.js';
 export * from './errors.js';
 export type * from './types.js';
 export { VERSION } from './version.js';
+export * from './handle.js';

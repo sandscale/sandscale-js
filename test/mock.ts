@@ -14,6 +14,8 @@ export interface Recorded {
   query: URLSearchParams;
   headers: IncomingMessage['headers'];
   body: string;
+  /** The body as sent. */
+  raw: Buffer;
 }
 
 export type Handler = (req: Recorded, res: ServerResponse) => void | Promise<void>;
@@ -60,6 +62,7 @@ export class MockServer {
       query: url.searchParams,
       headers: req.headers,
       body: Buffer.concat(chunks).toString('utf8'),
+      raw: Buffer.concat(chunks),
     };
     this.requests.push(recorded);
     if (!route) return send(res, 404, { error: { code: 'not_found', message: `no mock for ${method} ${url.pathname}` } });
