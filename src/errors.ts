@@ -50,7 +50,7 @@ export class SandscaleError extends Error {
  * that refused and, for the Free fair-use codes, when to try again.
  */
 export interface FairUseLimit {
-  /** `daily_vcpu_hours`, `vcpu_hours`, `free_plan`, `ramp_boxes` or `ramp_daily_vcpu_hours`. */
+  /** `daily_vcpu_hours`, `vcpu_hours`, `free_plan`, `ramp_boxes`, `ramp_daily_vcpu_hours` or `ramp_leases` (a build host lease). */
   limit?: string;
   plan?: string;
   allowed?: number;
@@ -186,9 +186,10 @@ export class FreeMonthlyLimitError extends LimitExceededError {
   }
 }
 /**
- * 429 `free_new_account_limit`: a new account's boxes or daily vCPU-hours are capped. `lift` names
- * what lifts it now: linking a GitHub account older than `fairUse.liftGithubMinAgeDays` days, the
- * only way offered; `rampEndsAt` is when it ends by itself; `retryAt` is set for the daily cap.
+ * 429 `free_new_account_limit`: a new account's boxes, daily vCPU-hours or build host leases are
+ * capped. `lift` names what lifts it now: linking a GitHub account older than
+ * `fairUse.liftGithubMinAgeDays` days, the only way offered; `rampEndsAt` is when it ends by
+ * itself; `retryAt` is set for the daily cap.
  */
 export class FreeNewAccountLimitError extends LimitExceededError {
   readonly fairUse: FairUseLimit;
@@ -245,6 +246,12 @@ export class ServerError extends SandscaleError {
 export class ServiceUnavailableError extends ServerError {}
 /** 503 `sandbox_waking`: the sandbox is resuming from a pause; retry the call after `retryAfterMs`. */
 export class SandboxWakingError extends ServiceUnavailableError {}
+/**
+ * 503 `image_updating`: Sandscale is updating the template's image on its sandbox hosts and the host
+ * the start was placed on does not have it yet. Nothing was started; start again after `retryAfterMs`,
+ * or start with `queue: true`, which waits until a host has it.
+ */
+export class ImageUpdatingError extends ServiceUnavailableError {}
 /** No answer: the connection failed or the call timed out. */
 export class ConnectionError extends SandscaleError {
   constructor(message: string, cause?: unknown) {
@@ -283,6 +290,7 @@ export function errorFor(status: number, code: string, message: string, extra: E
   if (/(^|_)kill_switch/.test(code)) return new KillSwitchError(status, code, message, extra);
   if (code === 'wrong_region' || code.startsWith('region_')) return new RegionError(status, code, message, extra);
   if (code === 'sandbox_waking') return new SandboxWakingError(status, code, message, extra);
+  if (code === 'image_updating') return new ImageUpdatingError(status, code, message, extra);
   if (UNAVAILABLE_CODES.has(code)) return new ServiceUnavailableError(status, code, message, extra);
   if (ENTITLEMENT_CODES.has(code) || code.startsWith('entitlement_') || code.startsWith('plan_') || code.endsWith('_not_in_plan')) {
     return new EntitlementError(status, code, message, extra);
@@ -330,6 +338,8 @@ export function parseErrorBody(status: number, statusText: string, text: string,
     if (err.details !== undefined && err.details !== null) extra.details = err.details;
     const limit = body.limit ?? (typeof extra.details === 'object' && extra.details !== null ? (extra.details as Record<string, unknown>).limit : undefined);
     if (typeof limit === 'object' && limit !== null && !Array.isArray(limit)) extra.limit = limit as Record<string, unknown>;
+    // Build Hosts carries the ledger's refusal flat in details (limit is its name, beside ramp_ends_at, lift, retry_at).
+    else if (typeof limit === 'string' && typeof extra.details === 'object' && extra.details !== null) extra.limit = extra.details as Record<string, unknown>;
     // The plan refusal names the feature and plan beside the code, or in details (Build Hosts).
     const det = (typeof extra.details === 'object' && extra.details !== null ? extra.details : {}) as Record<string, unknown>;
     const pick = (k: string): unknown => err[k] ?? det[k];
@@ -359,6 +369,9 @@ export function parseErrorBody(status: number, statusText: string, text: string,
   }
   extra.requestId ??= headers.get('X-Request-ID') ?? undefined;
   extra.retryAfterMs = retryAfterMs(headers.get('Retry-After'));
+  // A refusal that says when to retry in its detail and not in a header (snapshot_batches_busy).
+  const detailRetry = typeof extra.details === 'object' && extra.details !== null ? (extra.details as Record<string, unknown>).retry_after_seconds : undefined;
+  if (extra.retryAfterMs === 0 && typeof detailRetry === 'number' && detailRetry > 0) extra.retryAfterMs = detailRetry * 1000;
   return errorFor(status, code, message, extra);
 }
 

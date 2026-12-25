@@ -150,6 +150,62 @@ export class Account {
     return enc(this.t.requireOrg());
   }
 
+  /**
+   * The open source maintainer program: the organization's applications (status, decision and
+   * reason), its live or latest term, "What we look for" and whether it may apply now. The server
+   * decides all of it; applying is a signed-in person's, in the console.
+   */
+  async openSourceProgram(options: CallOptions = {}): Promise<OpenSourceProgram> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/orgs/${this.org()}/sandscale/billing/open-source-program`, ...opts(options) });
+    const p = raw.program && typeof raw.program === 'object' ? rec(raw.program) : undefined;
+    return {
+      canApply: raw.can_apply === true,
+      applyRefusal: optStr(raw.apply_refusal),
+      renewal: raw.renewal === true,
+      benefitMonths: num(raw.benefit_months),
+      noticeDays: num(raw.notice_days),
+      guide: (Array.isArray(raw.guide) ? raw.guide : []).map((g) => ({ key: str(rec(g).key), text: str(rec(g).text) })),
+      applications: (Array.isArray(raw.applications) ? raw.applications : []).map((a) => {
+        const r = rec(a);
+        return { id: str(r.id), repository: str(r.repository), githubUsername: str(r.github_username), status: str(r.status),
+          renewal: r.renewal === true, requestedAt: date(r.requested_at), decidedAt: date(r.decided_at), decisionReason: optStr(r.decision_reason) };
+      }),
+      program: p && { id: str(p.id), repository: str(p.repository), termStart: date(p.term_start), termEnd: date(p.term_end),
+        benefit: str(p.benefit), afterEnd: str(p.after_end), live: p.live === true, renewed: p.renewed === true },
+      raw,
+    };
+  }
+
+  /**
+   * The holiday compute boost as the organization sees it: whether the promotion is open, what a
+   * claim gives this organization, its claim (hours, used, left, when it ends) and whether the
+   * signed-in caller may claim now (`canClaim`, `reason`). The server decides all of it; claiming
+   * is a signed-in person's (the Owner), in the console, never an API key's.
+   */
+  async holidayBoost(options: CallOptions = {}): Promise<HolidayBoost> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/orgs/${this.org()}/sandscale/billing/holiday-boost`, ...opts(options) });
+    const o = raw.offer && typeof raw.offer === 'object' ? rec(raw.offer) : undefined;
+    const c = raw.claim && typeof raw.claim === 'object' ? rec(raw.claim) : undefined;
+    const bf = o && o.before && typeof o.before === 'object' ? rec(o.before) : undefined;
+    return {
+      open: raw.open === true,
+      claimed: raw.claimed === true,
+      canClaim: raw.can_claim === true,
+      reason: optStr(raw.reason),
+      message: optStr(raw.message),
+      offer: o && { plan: str(o.plan), extraHours: num(o.extra_hours), planHours: num(o.plan_hours), multiplier: num(o.multiplier),
+        dailyHours: num(o.daily_hours), maxBoxes: num(o.max_boxes), maxVcpuPerBox: num(o.max_vcpu_per_box), maxBoxMemoryGib: num(o.max_box_memory_gib),
+        maxMemoryGib: num(o.max_memory_gib), endsAt: date(o.ends_at), headline: str(o.headline), details: strs(o.details),
+        before: bf && { dailyHours: num(bf.daily_hours), maxBoxes: num(bf.max_boxes), maxVcpuPerBox: num(bf.max_vcpu_per_box), maxBoxMemoryGib: num(bf.max_box_memory_gib) },
+        finePrint: strs(o.fine_print) },
+      claim: c && { plan: str(c.plan), extraHours: num(c.extra_hours), usedHours: num(c.used_hours), leftHours: num(c.left_hours),
+        claimedAt: date(c.claimed_at), endsAt: date(c.ends_at), active: c.active === true, dailyFactor: num(c.daily_factor),
+        boxFactor: num(c.box_factor), vcpuFactor: num(c.vcpu_factor), maxVcpuPerBox: num(c.max_vcpu_per_box), maxMemoryGib: num(c.max_memory_gib) },
+      retryAt: date(raw.retry_at),
+      raw,
+    };
+  }
+
   /** The plan state, the offer in force, the credit balance and the price book. */
   async billing(options: CallOptions = {}): Promise<Billing> {
     const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/orgs/${this.org()}/sandscale/billing`, ...opts(options) });
@@ -329,4 +385,52 @@ export class Account {
   async deleteApiKey(id: string, options: CallOptions = {}): Promise<void> {
     await this.t.request({ method: 'DELETE', path: `/api/v1/account/api-keys/${enc(id)}`, ...opts(options) });
   }
+}
+
+/** The holiday compute boost as the organization sees it (`account.holidayBoost()`). Read only: claiming is a person's, in the console. */
+export interface HolidayBoost {
+  /** The promotion is switched on and inside its window. */
+  open: boolean;
+  claimed: boolean;
+  /** The caller may claim now; always false for an API key. `reason` names why not (`boost_off`, `boost_window`, `boost_plan`, `boost_sold_out`, `boost_person_claimed`, `boost_owner_only`, `boost_email_unverified`, `boost_not_eligible`, `boost_needs_verification`, `boost_email_disposable`, `boost_internal`, `boost_org_too_new`, `boost_region`). */
+  canClaim: boolean;
+  reason?: string;
+  message?: string;
+  /** What a claim gives this organization (the plan's extra hours and raised limits; a limit of 0 is no cap or unchanged). */
+  offer?: {
+    plan: string; extraHours: number; planHours: number; multiplier: number; dailyHours: number; maxBoxes: number;
+    maxVcpuPerBox: number; maxBoxMemoryGib: number; maxMemoryGib: number; endsAt?: Date; headline: string; details: string[];
+    /** The plan's own values of the limits the boost raises (0: no cap). */
+    before?: { dailyHours: number; maxBoxes: number; maxVcpuPerBox: number; maxBoxMemoryGib: number };
+    /** The claim's terms in short lines. */
+    finePrint: string[];
+  };
+  /** The organization's claim; `active` while its hours and raised limits apply. */
+  claim?: {
+    plan: string; extraHours: number; usedHours: number; leftHours: number; claimedAt?: Date; endsAt?: Date; active: boolean;
+    dailyFactor: number; boxFactor: number; vcpuFactor: number; maxVcpuPerBox: number; maxMemoryGib: number;
+  };
+  /** When the organization may claim, with reason `boost_org_too_new`. */
+  retryAt?: Date;
+  raw: Record<string, unknown>;
+}
+
+/** The open source maintainer program as the organization sees it (`account.openSourceProgram()`). */
+export interface OpenSourceProgram {
+  /** Whether an application is accepted now; `applyRefusal` names why not (`application_pending`, `oss_program_live`, ...). */
+  canApply: boolean;
+  applyRefusal?: string;
+  /** The next application renews the live term. */
+  renewal: boolean;
+  benefitMonths: number;
+  noticeDays: number;
+  /** "What we look for", from the server's guide. */
+  guide: { key: string; text: string }[];
+  applications: {
+    id: string; repository: string; githubUsername: string; status: string; renewal: boolean;
+    requestedAt?: Date; decidedAt?: Date; decisionReason?: string;
+  }[];
+  /** The live term, else the latest one. `afterEnd` is `free` or `paid_pro`; overage stays off while it is live. */
+  program?: { id: string; repository: string; termStart?: Date; termEnd?: Date; benefit: string; afterEnd: string; live: boolean; renewed: boolean };
+  raw: Record<string, unknown>;
 }

@@ -30,8 +30,9 @@ export class Volumes {
   /** Lists volumes: of one region when one is named, else of every live region. */
   async list(options: CallOptions = {}): Promise<ListResult<Volume>> {
     return listAcrossRegions(this.t, options.region, async (region) => {
-      const raw = await this.t.request<{ data?: Raw[] }>({ method: 'GET', path: '/api/v1/sandbox/volumes', region, signal: options.signal });
-      return { data: (raw.data ?? []).map((v) => toVolume(v, region)), page: { region, hasMore: false } };
+      // The route answers {volumes: [...]}; data is read for an older server.
+      const raw = await this.t.request<{ volumes?: Raw[]; data?: Raw[] }>({ method: 'GET', path: '/api/v1/sandbox/volumes', region, signal: options.signal });
+      return { data: (raw.volumes ?? raw.data ?? []).map((v) => toVolume(v, region)), page: { region, hasMore: false } };
     });
   }
 
@@ -52,8 +53,9 @@ export class Caches {
   /** Lists cache entries: of one region when one is named, else of every live region. */
   async list(options: CallOptions = {}): Promise<ListResult<DependencyCache>> {
     return listAcrossRegions(this.t, options.region, async (region) => {
-      const raw = await this.t.request<{ data?: Raw[] }>({ method: 'GET', path: '/api/v1/sandbox/caches', region, signal: options.signal });
-      return { data: (raw.data ?? []).map((c) => toDependencyCache(c, region)), page: { region, hasMore: false } };
+      // The route answers {caches: [...]}; data is read for an older server.
+      const raw = await this.t.request<{ caches?: Raw[]; data?: Raw[] }>({ method: 'GET', path: '/api/v1/sandbox/caches', region, signal: options.signal });
+      return { data: (raw.caches ?? raw.data ?? []).map((c) => toDependencyCache(c, region)), page: { region, hasMore: false } };
     });
   }
 
@@ -106,6 +108,7 @@ export function toCacheResult(raw: Raw): CacheResult {
     saved: raw.saved === true,
     exists: raw.exists === true,
     sizeBytes: Number(raw.size_bytes ?? 0),
+    savedBy: (raw.saved_by as string) || undefined,
     raw,
   };
 }

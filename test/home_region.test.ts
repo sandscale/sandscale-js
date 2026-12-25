@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { RegionError, Sandscale } from '../src/index.js';
 
 // A call that names no region is sent once to the home region a 421 wrong_region answer names
-// and the client remembers it.
+//, and the client remembers it.
 
 const wrong = (regionUrl: string) =>
   new Response(JSON.stringify({ code: 'wrong_region', message: 'm', region: 'eu1', region_url: regionUrl, error: { code: 'wrong_region', message: 'm' } }), {

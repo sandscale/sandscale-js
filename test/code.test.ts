@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The typed API (`client.api`, built from the generated operations table) and code mode
-// (execute, tasks, search, policy) against a mock server answering the code mode HTTP contract.
+// (execute, tasks, search, policy) against a mock server answering the HTTP contract of
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {

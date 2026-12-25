@@ -2,7 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { enc, type CallOptions, type Region, type Transport } from './http.js';
-import { date, listAcrossRegions, opts } from './sandboxes.js';
+import { date, listAcrossRegions, opts, toOutputView, viewQuery, type OutputView, type OutputViewRequest } from './sandboxes.js';
+import {
+  execBody,
+  toExecResult,
+  toRunOutput,
+  toRunStart,
+  type WorkspaceExecOptions,
+  type WorkspaceExecResult,
+  type WorkspaceRunOutput,
+  type WorkspaceRunOutputOptions,
+  type WorkspaceRunStart,
+} from './workspace_runs.js';
 import type {
   AgentTask,
   AppShare,
@@ -154,6 +165,52 @@ export class Workspaces {
     await this.t.request({ method: 'DELETE', path: `/api/v1/orgs/${this.org()}/workspaces/${enc(id)}`, ...opts(options) });
   }
 
+  /** Runs one command in a running workspace as you and waits for it (the owner only). */
+  async exec(id: string, options: WorkspaceExecOptions): Promise<WorkspaceExecResult> {
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: `/api/v1/orgs/${this.org()}/workspaces/${enc(id)}/exec`,
+      json: execBody(options, false),
+      timeoutMs: ((options.timeoutSec ?? 60) + 30) * 1000,
+      ...opts(options),
+    });
+    return toExecResult(raw);
+  }
+
+  /** Starts one command in the background and answers its run at once; read it with `runOutput`. */
+  async execBackground(id: string, options: WorkspaceExecOptions): Promise<WorkspaceRunStart> {
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: `/api/v1/orgs/${this.org()}/workspaces/${enc(id)}/exec`,
+      json: execBody(options, true),
+      ...opts(options),
+    });
+    return toRunStart(raw);
+  }
+
+  /** A background run's state and a view of its output, also while it runs. */
+  async runOutput(id: string, runId: string, options: WorkspaceRunOutputOptions = {}): Promise<WorkspaceRunOutput> {
+    const query = { ...(options.view ? viewQuery(options.view) : {}), wait: options.waitSec };
+    const raw = await this.t.request<Raw>({
+      method: 'GET',
+      path: `/api/v1/orgs/${this.org()}/workspaces/${enc(id)}/runs/${enc(runId)}/output`,
+      query,
+      timeoutMs: ((options.waitSec ?? 0) + 60) * 1000,
+      ...opts(options),
+    });
+    return toRunOutput(raw);
+  }
+
+  /** Ends a background run with its child processes; `alreadyEnded` when it had ended. */
+  async stopRun(id: string, runId: string, options: CallOptions = {}): Promise<{ stopped: boolean; alreadyEnded: boolean }> {
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: `/api/v1/orgs/${this.org()}/workspaces/${enc(id)}/runs/${enc(runId)}/stop`,
+      ...opts(options),
+    });
+    return { stopped: raw.stopped === true, alreadyEnded: raw.already_ended === true };
+  }
+
   /** Queues a rebuild, optionally on another template version. */
   async rebuild(id: string, options: RebuildWorkspaceOptions = {}): Promise<WorkspaceBuild> {
     const json: Raw = {};
@@ -297,6 +354,53 @@ export interface SSHCertificate {
   ssh: Raw;
 }
 
+/** One command on a lease's host (`BuildHosts.exec`). */
+export interface LeaseExecOptions extends CallOptions {
+  /** Working directory relative to the holder's home on the host (no `..`). */
+  cwd?: string;
+  env?: Record<string, string>;
+  timeoutSec?: number;
+  /** Standard input, base64, at most 1 MiB. */
+  stdin?: string;
+}
+
+/** A command's result on a lease's host. */
+export interface LeaseExecResult extends Regional {
+  runId: string;
+  leaseId: string;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  durationMs: number;
+  error?: string;
+  run?: LeaseRun;
+  /** false: the command ran but the server could not store its output (output not stored). */
+  logStored?: boolean;
+  raw: Raw;
+}
+
+/** Part of a lease run's log (`BuildHosts.runOutput`). */
+export interface LeaseRunOutput extends Regional {
+  run: LeaseRun;
+  /** The run is still running on the host: its log is stored when it ends. */
+  running: boolean;
+  view?: OutputView;
+  /** false: the command ran but the server could not store its output; `note` says "output not stored". */
+  logStored?: boolean;
+  note?: string;
+}
+
+/** How long a waited command may take over HTTP: its timeout (the server's default 60 s) plus the worker's 30 s margin; the client's default request timeout (60 s) would cut a command that runs its whole default timeout. */
+function leaseExecTimeoutMs(timeoutSec: number | undefined): number {
+  return ((timeoutSec !== undefined && timeoutSec > 0 ? timeoutSec : 60) + 30) * 1000;
+}
+
+function leaseExecBody(command: string[], o: LeaseExecOptions): Raw {
+  if (!Array.isArray(command) || command.length === 0) throw new TypeError('the command is empty');
+  return { command, cwd: o.cwd, env: o.env, timeout_sec: o.timeoutSec, stdin: o.stdin };
+}
+
 export class BuildHosts {
   constructor(
     private readonly t: Transport,
@@ -396,6 +500,68 @@ export class BuildHosts {
   async getRun(leaseId: string, runId: string, options: CallOptions = {}): Promise<LeaseRun> {
     const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/orgs/${this.org()}/build/leases/${enc(leaseId)}/runs/${enc(runId)}`, ...opts(options) });
     return toRun(raw, this.t.regionOf(options.region));
+  }
+
+  /**
+   * Runs one command on a cloud lease's host without SSH and answers when it ends (`timeoutSec`
+   * at most 600). The server records it as a run of the lease and decides everything: only the
+   * lease's holder reaches it, and a lab lease is refused (409 `lease_host_not_workspace`).
+   */
+  async exec(leaseId: string, command: string[], options: LeaseExecOptions = {}): Promise<LeaseExecResult> {
+    const region = this.t.regionOf(options.region);
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: `/api/v1/orgs/${this.org()}/build/leases/${enc(leaseId)}/exec`,
+      json: leaseExecBody(command, options),
+      timeoutMs: leaseExecTimeoutMs(options.timeoutSec),
+      ...opts(options),
+    });
+    return {
+      runId: rstr(raw.run_id),
+      leaseId: rstr(raw.lease_id),
+      exitCode: typeof raw.exit_code === 'number' ? raw.exit_code : -1,
+      stdout: rstr(raw.stdout),
+      stderr: rstr(raw.stderr),
+      timedOut: raw.timed_out === true,
+      durationMs: typeof raw.duration_ms === 'number' ? raw.duration_ms : 0,
+      error: ropt(raw.error),
+      run: raw.run && typeof raw.run === 'object' ? toRun(raw.run as Raw, region) : undefined,
+      logStored: raw.log_stored === false ? false : undefined,
+      region,
+      raw,
+    };
+  }
+
+  /** Starts one command on a cloud lease's host and answers at once with its run (the server bounds it to 15 minutes). */
+  async execBackground(leaseId: string, command: string[], options: LeaseExecOptions = {}): Promise<LeaseRun> {
+    const region = this.t.regionOf(options.region);
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: `/api/v1/orgs/${this.org()}/build/leases/${enc(leaseId)}/exec`,
+      json: { ...leaseExecBody(command, options), wait: false },
+      ...opts(options),
+    });
+    const run = raw.run && typeof raw.run === 'object' ? (raw.run as Raw) : { id: raw.run_id, lease_id: raw.lease_id, state: raw.state };
+    return toRun(run, region);
+  }
+
+  /** Part of a lease run's log (stdout then stderr as the server stored it); the last lines by default. Holder only. */
+  async runOutput(leaseId: string, runId: string, options: CallOptions & { view?: Omit<OutputViewRequest, 'stream'> } = {}): Promise<LeaseRunOutput> {
+    const region = this.t.regionOf(options.region);
+    const raw = await this.t.request<Raw>({
+      method: 'GET',
+      path: `/api/v1/orgs/${this.org()}/build/leases/${enc(leaseId)}/runs/${enc(runId)}/output`,
+      query: options.view ? viewQuery(options.view) : undefined,
+      ...opts(options),
+    });
+    return {
+      run: toRun((raw.run ?? {}) as Raw, region),
+      running: raw.running === true,
+      view: toOutputView(raw.view),
+      logStored: raw.log_stored === false ? false : undefined,
+      note: ropt(raw.note),
+      region,
+    };
   }
 
   async listArtifacts(leaseId: string, options: CallOptions = {}): Promise<LeaseArtifact[]> {

@@ -30,16 +30,47 @@ export interface Capabilities {
     network: string[];
     /** Modes that exist but are not available, with the reason. */
     networkUnavailable: Record<string, string>;
+    /** Open web for the organization now (Sandscale): offered or why not, and each box's limits. */
+    openWeb?: CapabilitiesOpenWeb;
   };
   /** Set when no sandbox can start now whatever is chosen. */
   cannotStart?: { code: string; reason: string };
-  /** minMemMb: the least memory the template runs in (builtin:desktop); a start below it is refused. */
+  /** minMemMb: the least memory the template runs in (builtin:desktop 2048, builtin:browser 1024); a start below it is refused. */
   templates: { id: string; startable: boolean; contains?: string; reason?: string; minMemMb?: number }[];
   features: Record<string, boolean>;
   regions: { id: string; status?: string }[];
   usage: CapabilitiesUsage;
   /** The plan's workstation limits and how many the organization has (the create form's own answer). */
   workstations: CapabilitiesWorkstations;
+}
+
+/** Open web (`network: "open_web"`) as the server reports it in the launch options. */
+export interface CapabilitiesOpenWeb {
+  offered: boolean;
+  /** Why not: open_web_not_offered, network_not_in_plan, open_web_disabled (Sandscale), open_web_off_by_organization, open_web_account_standing, egress_monthly_cap_reached or egress_daily_cap_reached. */
+  reason?: string;
+  /** cell or organization, when a Sandscale kill switch holds it off. */
+  killSwitch?: string;
+  /** Per open web box. */
+  mbps?: number;
+  maxConnections?: number;
+  newConnectionsPerSecond?: number;
+  /** The organization's open web bytes of the UTC day (both directions) and its cap. */
+  dailyCapBytes?: number;
+  usedBytesToday?: number;
+  resetsAt?: string;
+  ports: number[];
+  mailPortsBlocked: number[];
+  /** The organization's own switch: `"on"`, or `"off"` when an administrator turned open web off. */
+  organizationSwitch?: string;
+  /** suspended, trust_limited, payment_restricted or compute_paused (with open_web_account_standing). */
+  standing?: string;
+  /** What open web needs, in the server's words. */
+  requirements?: string[];
+  /** The organization's open web bytes of the calendar month (UTC) and its cap. */
+  monthlyCapBytes?: number;
+  usedBytesThisMonth?: number;
+  monthResetsAt?: string;
 }
 
 export type CapabilitiesWorkstations =
@@ -130,6 +161,7 @@ export async function capabilities(t: Transport, options: CallOptions = {}): Pro
       sizeNote: str(size.region_note),
       network,
       networkUnavailable,
+      openWeb: openWebOf(obj(opts.network)),
     },
     templates: list(opts.templates).map((tpl) => ({
       id: String(tpl.id ?? ''),
@@ -203,4 +235,33 @@ function usageOf(r: { ok: true; v: Raw } | { ok: false; e: unknown }): Capabilit
     if (str(daily.retry_at)) out.retryAt = str(daily.retry_at);
   }
   return out;
+}
+
+/** The launch options' network.open_web, or undefined when the server reports none (Keystone). */
+export function openWebOf(network: Raw): CapabilitiesOpenWeb | undefined {
+  const ow = network.open_web;
+  if (!ow || typeof ow !== 'object') return undefined;
+  const o = ow as Raw;
+  const limits = obj(o.limits);
+  const usage = obj(o.usage);
+  const ints = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is number => typeof x === 'number') : []);
+  return {
+    offered: o.offered === true,
+    reason: str(o.reason),
+    killSwitch: str(o.kill_switch),
+    mbps: num(limits.mbps),
+    maxConnections: num(limits.max_connections),
+    newConnectionsPerSecond: num(limits.new_connections_per_second),
+    dailyCapBytes: num(limits.daily_cap_bytes) ?? num(usage.cap_bytes),
+    usedBytesToday: num(usage.reserved_bytes),
+    resetsAt: str(usage.reset_at),
+    ports: ints(o.ports),
+    mailPortsBlocked: ints(o.mail_ports_blocked),
+    organizationSwitch: str(o.organization_switch),
+    standing: str(o.standing),
+    requirements: Array.isArray(o.requirements) ? o.requirements.filter((x): x is string => typeof x === 'string') : undefined,
+    monthlyCapBytes: num(usage.month_cap_bytes),
+    usedBytesThisMonth: num(usage.month_used_bytes),
+    monthResetsAt: str(usage.month_reset_at),
+  };
 }

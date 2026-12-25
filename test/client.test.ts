@@ -25,6 +25,7 @@ import {
   type ClientOptions,
 } from '../src/index.js';
 import { MockServer, errorBody, send, sse } from './mock.js';
+import { LIVE_MARGIN_MS } from '../src/live.js';
 
 const ORG = 'org-1';
 let api: MockServer;
@@ -173,8 +174,8 @@ describe('retries', () => {
   });
 
   it('never retries a call that is not safe', async () => {
-    api.json('POST', '/api/v1/sandbox/instances', 503, errorBody('provisioner_unavailable', 'busy'));
-    await expect(client().sandboxes.create()).rejects.toBeInstanceOf(ServerError);
+    api.json('POST', '/api/v1/sandbox/instances/{}/pause', 503, errorBody('provisioner_unavailable', 'busy'));
+    await expect(client().sandboxes.pause('x')).rejects.toBeInstanceOf(ServerError);
     expect(api.requests).toHaveLength(1);
   });
 
@@ -306,7 +307,7 @@ describe('sandboxes', () => {
     api.json('POST', '/api/v1/sandbox/instances/{}/snapshot', 201, snap);
     api.json('GET', '/api/v1/sandbox/instances/{}/snapshots', 200, { snapshots: [snap] });
     const c = client();
-    expect(await c.sandboxes.snapshot('sb-1', { label: 'l' })).toMatchObject({ id: 'sn-1', status: 'creating', label: 'l' });
+    expect(await c.sandboxes.snapshot('sb-1', { label: 'l', wait: false })).toMatchObject({ id: 'sn-1', status: 'creating', label: 'l' });
     expect(JSON.parse(api.requests[0].body)).toEqual({ label: 'l' });
     expect((await c.sandboxes.listSnapshots('sb-1')).map((s) => s.id)).toEqual(['sn-1']);
   });
@@ -334,10 +335,10 @@ describe('sandboxes', () => {
   });
 
   it('caches: restore and save send the lockfile and read the answer', async () => {
-    api.json('POST', '/api/v1/sandbox/instances/{}/caches/restore', 200, { cache_id: 'c-1', key: 'k', ecosystem: 'npm', path: '/root/.npm', hit: true, saved: false, exists: true, size_bytes: 5 });
+    api.json('POST', '/api/v1/sandbox/instances/{}/caches/restore', 200, { cache_id: 'c-1', key: 'k', ecosystem: 'npm', path: '/root/.npm', hit: true, saved: false, exists: true, size_bytes: 5, saved_by: 'usr-mate' });
     api.json('POST', '/api/v1/sandbox/instances/{}/caches/save', 200, { key: 'k', ecosystem: 'npm', path: '/root/.npm', hit: false, saved: false, exists: true, size_bytes: 5 });
     const c = client();
-    expect(await c.sandboxes.restoreCache('sb-1', { ecosystem: 'npm', lockfile: '/workspace/package-lock.json' })).toMatchObject({ cacheId: 'c-1', hit: true, sizeBytes: 5 });
+    expect(await c.sandboxes.restoreCache('sb-1', { ecosystem: 'npm', lockfile: '/workspace/package-lock.json' })).toMatchObject({ cacheId: 'c-1', hit: true, sizeBytes: 5, savedBy: 'usr-mate' });
     expect(JSON.parse(api.requests[0].body)).toEqual({ ecosystem: 'npm', lockfile: '/workspace/package-lock.json' });
     expect(await c.sandboxes.saveCache('sb-1', { ecosystem: 'npm', lockfile: '/workspace/package-lock.json', path: '/root/.npm' })).toMatchObject({ saved: false, exists: true });
     expect(JSON.parse(api.requests[1].body)).toEqual({ ecosystem: 'npm', lockfile: '/workspace/package-lock.json', path: '/root/.npm' });
@@ -392,7 +393,8 @@ describe('sandboxes', () => {
       onStderr: (d) => out.push(`err:${d}`),
     });
     expect(out).toEqual(['out:hi\n', 'err:w\n']);
-    expect(res).toMatchObject({ runId: 'r2', exitCode: 4, stdout: 'hi\n', stderr: 'w\n', streamed: true });
+    // Every chunk came with the end at once (as from a server or proxy that held the stream): not streamed.
+    expect(res).toMatchObject({ runId: 'r2', exitCode: 4, stdout: 'hi\n', stderr: 'w\n', streamed: false });
     // No run listing: the run is known by its id.
     expect(api.requests.map((r) => r.route)).toEqual([
       'POST /api/v1/sandbox/instances/{}/exec',
@@ -405,7 +407,32 @@ describe('sandboxes', () => {
     api.on('GET', '/api/v1/sandbox/instances/{}/logs', (_r, res) => sse(res, [{ event: 'done', data: {} }]));
     api.json('GET', '/api/v1/sandbox/runs/{}', 200, { id: 'r3', status: 'timed_out', exit_code: 124, duration_ms: 9 });
     const res = await client().sandboxes.run('sb-1', ['sleep', '9'], { onStdout: () => undefined });
-    expect(res).toMatchObject({ runId: 'r3', exitCode: 124, timedOut: true, durationMs: 9, streamed: true });
+    expect(res).toMatchObject({ runId: 'r3', exitCode: 124, timedOut: true, durationMs: 9, streamed: false });
+  });
+
+  it('run reports streamed only when output arrived before the end', async () => {
+    api.json('POST', '/api/v1/sandbox/instances/{}/exec', 202, { run_id: 'r7', status: 'queued' });
+    api.on('GET', '/api/v1/sandbox/instances/{}/logs', (_r, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`event: chunk\ndata: ${JSON.stringify({ chunk_index: 0, stream: 'stdout', data: 'step 1\n' })}\n\n`);
+      setTimeout(() => res.end(`event: done\ndata: ${JSON.stringify({ run_id: 'r7', status: 'completed', exit_code: 0 })}\n\n`), LIVE_MARGIN_MS + 200);
+    });
+    const live = await client().sandboxes.run('sb-1', 'echo step 1', { onStdout: () => undefined });
+    expect(live).toMatchObject({ runId: 'r7', stdout: 'step 1\n', streamed: true });
+    // Held until the end, a slow callback does not make it look live.
+    api.on('GET', '/api/v1/sandbox/instances/{}/logs', (_r, res) =>
+      sse(res, [
+        { event: 'chunk', data: { chunk_index: 0, stream: 'stdout', data: 'a' } },
+        { event: 'chunk', data: { chunk_index: 1, stream: 'stdout', data: 'b' } },
+        { event: 'done', data: { run_id: 'r7', status: 'completed', exit_code: 0 } },
+      ]),
+    );
+    const slow = (_d: string) => {
+      const until = Date.now() + LIVE_MARGIN_MS + 50;
+      while (Date.now() < until);
+    };
+    const held = await client().sandboxes.run('sb-1', 'echo ab', { onStdout: slow });
+    expect(held).toMatchObject({ stdout: 'ab', streamed: false });
   });
 
   it('runOutput reads a run that was not waited for, and run surfaces error', async () => {
@@ -597,6 +624,9 @@ describe('Sandscale regions (decision 12)', () => {
     // Sandboxes, cloud workspaces and build leases are forwarded.
     await c.sandboxes.get('sb', { region: 'eu' });
     expect(urls[urls.length - 1]).toBe('https://api.sandscale.dev/api/v1/sandbox/instances/sb?region=eu1');
+    // A snapshot is listed, read and deleted in the region of its sandbox (sandscale/technical-issue#33): not refused.
+    await c.snapshots.delete('sn', { region: 'eu' });
+    expect(urls[urls.length - 1]).toBe('https://api.sandscale.dev/api/v1/sandbox/snapshots/sn?region=eu1');
   });
 
   it('keeps wrong_region a typed RegionError', async () => {

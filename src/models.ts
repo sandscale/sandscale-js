@@ -55,6 +55,27 @@ export interface PreviewLink extends Regional {
   raw: Raw;
 }
 
+/**
+ * Whether public preview links can be made now. `available` is false with `code` and `reason` when
+ * the deployment does not offer them (`public_preview_unavailable`), the plan is Free
+ * (`public_preview_not_in_plan`), the organization's switch is off (`public_preview_off`) or, for one
+ * sandbox, the box runs a desktop or a terminal (`public_preview_desktop_or_terminal`).
+ * `reservedPorts` are the ports a public link is never made to.
+ */
+export interface PublicPreviewStatus {
+  available: boolean;
+  code?: string;
+  reason?: string;
+  reservedPorts: number[];
+}
+
+/** The organization's switch for public preview links (off by default) and whether they can be made now. */
+export interface PublicPreviewPolicy extends PublicPreviewStatus {
+  publicLinks: boolean;
+  updatedBy?: string;
+  updatedAt?: Date;
+}
+
 export interface CreatePreviewLinkOptions extends CallOptions {
   visibility: PreviewVisibility;
   /** Seconds the link lives (60 to 86400; default 3600). */
