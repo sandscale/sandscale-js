@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Runs against a real sandbox API only when SANDSCALE_REAL_SERVER is set: the server of
-// the source repository's test server (the sandbox API on PostgreSQL, a worker that runs
+// sdk/scripts/test-real-server.sh (Keystone's sandbox API on PostgreSQL, a worker that runs
 // commands with the host's sh). Paths are below a fresh temporary directory of that host.
 
 import { describe, expect, it } from 'vitest';

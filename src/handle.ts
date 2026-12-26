@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { SandscaleError } from './errors.js';
+import { LiveOutput } from './live.js';
 import type { CallOptions, Region } from './http.js';
+import type { UploadFolderOptions, UploadFolderResult, UploadLink, UploadLinkOptions } from './upload.js';
 import type { CreatePreviewLinkOptions } from './models.js';
-import { noticesOf, type Sandboxes, type SandboxGitGrant, type TestReportFormat, type TestResults, type StartSessionOptions, type SessionInfo, type SessionOutput, type OutputViewRequest, type RunOutput, type RunEnd } from './sandboxes.js';
+import { noticesOf, type Sandboxes, type SandboxGitGrant, type GitPublishOptions, type GitPublishResult, type TestReportFormat, type TestResults, type StartSessionOptions, type SessionInfo, type SessionOutput, type OutputViewRequest, type RunOutput, type RunEnd } from './sandboxes.js';
 import type {
   BatchCommand,
   BatchReadOptions,
@@ -108,6 +110,7 @@ export class CommandHandle {
   private end?: RunEnd;
   private done?: Promise<RunResult>;
   private nextChunk?: number;
+  private readonly live = new LiveOutput();
 
   constructor(
     private readonly sandboxes: Sandboxes,
@@ -126,11 +129,15 @@ export class CommandHandle {
       region: this.region,
       signal: options.signal,
       fromChunk: this.nextChunk,
-      onDone: (d) => (this.end = d),
+      onDone: (d) => {
+        this.end = d;
+        this.live.ended();
+      },
     })) {
       this.nextChunk = chunk.chunkIndex + 1;
       if (chunk.stream === 'stderr') this.stderr += chunk.data;
       else this.stdout += chunk.data;
+      this.live.arrived(chunk.data);
       yield chunk;
     }
   }
@@ -139,10 +146,10 @@ export class CommandHandle {
   wait(options: { onStdout?: (data: string) => void; onStderr?: (data: string) => void; signal?: AbortSignal } = {}): Promise<RunResult> {
     this.done ??= (async () => {
       for await (const chunk of this.output({ signal: options.signal })) {
-        (chunk.stream === 'stderr' ? options.onStderr : options.onStdout)?.(chunk.data);
+        this.live.call(chunk.stream === 'stderr' ? options.onStderr : options.onStdout, chunk.data);
       }
       const final = this.end?.exitCode === undefined ? await this.sandboxes.getRun(this.runId, { region: this.region }) : this.end.raw;
-      return toResult(this.runId, final, this.stdout, this.stderr);
+      return toResult(this.runId, final, this.stdout, this.stderr, this.live.streamed);
     })();
     return this.done;
   }
@@ -163,7 +170,7 @@ export class CommandHandle {
   }
 }
 
-function toResult(runId: string, raw: Record<string, unknown>, stdout: string, stderr: string): RunResult {
+function toResult(runId: string, raw: Record<string, unknown>, stdout: string, stderr: string, streamed: boolean): RunResult {
   return {
     runId,
     exitCode: typeof raw.exit_code === 'number' ? raw.exit_code : -1,
@@ -173,7 +180,7 @@ function toResult(runId: string, raw: Record<string, unknown>, stdout: string, s
     oomKilled: raw.oom_killed === true,
     timedOut: raw.timed_out === true,
     error: typeof raw.error === 'string' && raw.error ? raw.error : undefined,
-    streamed: true,
+    streamed,
     notices: noticesOf(raw.notices),
   };
 }
@@ -204,6 +211,14 @@ export class SandboxFiles {
   /** Writes many files in one request (one archive the server unpacks below `dir`, /workspace by default). */
   writeFiles(files: WriteEntry[], options?: CallOptions & { dir?: string }): Promise<{ files: number; bytes: number }> {
     return this.s.writeFiles(this.id, files, this.o(options));
+  }
+  /** A single-use upload link a local tool fills with one PUT and no credential. */
+  uploadLink(options?: UploadLinkOptions): Promise<UploadLink> {
+    return this.s.uploadLink(this.id, this.o(options));
+  }
+  /** Uploads a local folder through upload links (Node.js), unpacked into `dir` (default /workspace/project). */
+  uploadFolder(localDir: string, options?: UploadFolderOptions): Promise<UploadFolderResult> {
+    return this.s.uploadFolder(this.id, localDir, this.o(options));
   }
   list(path: string, options?: CallOptions & { depth?: number }): Promise<ListEntry[]> {
     return this.s.listTree(this.id, path, this.o(options)).then((l) => l.entries);
@@ -304,6 +319,10 @@ export class SandboxGit {
   pullRequest(grantId: string, branch: string, title: string, options: CallOptions & { body?: string; base?: string } = {}): Promise<Record<string, unknown>> {
     return this.s.gitPullRequest(this.id, grantId, branch, title, { region: this.region, ...options });
   }
+  /** Commits, pushes and opens a pull request from this sandbox in one call. */
+  publish(publish: GitPublishOptions, options: CallOptions = {}): Promise<GitPublishResult> {
+    return this.s.gitPublish(this.id, publish, { region: this.region, ...options });
+  }
 }
 
 /**
@@ -344,6 +363,16 @@ export class SandboxHandle {
   /** True while the sandbox runs (not paused, not ended), as the server says now. */
   async isRunning(options: CallOptions = {}): Promise<boolean> {
     return (await this.refresh(options)).status === 'running';
+  }
+
+  /** Uploads a local folder through upload links (Node.js); as `files.uploadFolder`. */
+  uploadFolder(localDir: string, options: UploadFolderOptions = {}): Promise<UploadFolderResult> {
+    return this.files.uploadFolder(localDir, options);
+  }
+
+  /** A single-use upload link; as `files.uploadLink`. */
+  uploadLink(options: UploadLinkOptions = {}): Promise<UploadLink> {
+    return this.files.uploadLink(options);
   }
 
   /** Stops the sandbox. Stopping one that already ended is not an error. */

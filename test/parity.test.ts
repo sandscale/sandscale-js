@@ -2,15 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Parity with the server's Sandscale API: every call of the SDK's later services against a mock
-// server answering the shapes the server documents (the Sandscale API reference).
+// server answering the shapes the server documents (docs/sandbox, docs/cloud, the OpenAPI spec).
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   EntitlementError,
+  FreeNewAccountLimitError,
   LimitExceededError,
   parseErrorBody,
+  PermissionDeniedError,
   Sandscale,
   SandboxWakingError,
+  ImageUpdatingError,
   ServerError,
   ServiceUnavailableError,
   verifyWebhookSignature,
@@ -79,6 +82,19 @@ describe('ports, preview links and SSH', () => {
     expect(await c.sandboxes.listPreviewLinks('sb')).toHaveLength(1);
     await c.sandboxes.revokePreviewLink('sb', 'l-1');
     expect(api.requests[2].method).toBe('DELETE');
+  });
+
+  it('reads and sets public preview links', async () => {
+    api.json('GET', '/api/v1/sandbox/instances/{}/preview-links', 200, { preview_links: [], visibilities: ['team'], public: { available: false, code: 'public_preview_desktop_or_terminal', reason: 'desktop', reserved_ports: [22, 5900] } });
+    api.json('GET', '/api/v1/sandbox/policy/public-preview', 200, { public_links: false, available: false, code: 'public_preview_off', reserved_ports: [22] });
+    api.json('PUT', '/api/v1/sandbox/policy/public-preview', 200, { public_links: true, available: true, reserved_ports: [22], updated_at: '2026-12-20T00:00:00Z' });
+    const c = client();
+    expect(await c.sandboxes.publicPreviewStatus('sb')).toEqual({ available: false, code: 'public_preview_desktop_or_terminal', reason: 'desktop', reservedPorts: [22, 5900] });
+    expect(await c.sandboxes.publicPreviewPolicy()).toMatchObject({ publicLinks: false, available: false, code: 'public_preview_off' });
+    const on = await c.sandboxes.setPublicPreview(true);
+    expect(body(2)).toEqual({ public_links: true });
+    expect(on).toMatchObject({ publicLinks: true, available: true });
+    expect(on.updatedAt).toEqual(new Date('2026-12-20T00:00:00Z'));
   });
 
   it('reads SSH info and a certificate', async () => {
@@ -293,6 +309,83 @@ describe('sandboxes.activity', () => {
   });
 });
 
+describe('sandboxes.computeActivity', () => {
+  const answer = {
+    from: '2026-12-01', to: '2026-12-24', scope: 'organization', scopes: ['me', 'organization'],
+    kinds: [{ kind: 'sandbox_command', group: 'sandboxes', label: 'sandbox commands' }],
+    groups: [
+      {
+        id: 'all', label: 'All', total: 5, vcpu_hours: 1.5, headline: '5 compute actions in the last 24 days, by everyone',
+        busiest: { date: '2026-12-20', count: 3, text: '3 actions on Dec 20' },
+        days: [{ date: '2026-12-20', count: 3, kinds: { sandbox_command: 3 }, vcpu_hours: 1.25, summary: '3 sandbox commands, 1.3 vCPU-hours' }],
+      },
+      { id: 'workspaces', label: 'Workspaces', total: 0, vcpu_hours: 0, headline: 'none', days: [] },
+    ],
+  };
+
+  it('sends days and scope and maps the answer', async () => {
+    api.json('GET', '/api/v1/sandbox/compute-activity', 200, answer);
+    const a = await client().sandboxes.computeActivity({ days: 24, scope: 'organization', region: 'us' });
+    expect(api.requests[0].query.get('days')).toBe('24');
+    expect(api.requests[0].query.get('scope')).toBe('organization');
+    expect(a.region).toBe('us');
+    expect(a).toMatchObject({ from: '2026-12-01', to: '2026-12-24', scope: 'organization', scopes: ['me', 'organization'] });
+    expect(a.kinds[0]).toEqual({ kind: 'sandbox_command', group: 'sandboxes', label: 'sandbox commands' });
+    expect(a.groups[0]).toEqual({
+      id: 'all', label: 'All', total: 5, vcpuHours: 1.5, headline: '5 compute actions in the last 24 days, by everyone',
+      busiest: { date: '2026-12-20', count: 3, text: '3 actions on Dec 20' },
+      days: [{ date: '2026-12-20', count: 3, kinds: { sandbox_command: 3 }, vcpuHours: 1.25, summary: '3 sandbox commands, 1.3 vCPU-hours' }],
+    });
+    expect(a.groups[1].busiest).toBeUndefined();
+  });
+
+  it('leaves days and scope out by default', async () => {
+    api.json('GET', '/api/v1/sandbox/compute-activity', 200, { ...answer, scope: 'me', scopes: ['me'] });
+    const a = await client().sandboxes.computeActivity();
+    expect(api.requests[0].query.has('days')).toBe(false);
+    expect(api.requests[0].query.has('scope')).toBe(false);
+    expect(a.scope).toBe('me');
+  });
+
+  it('surfaces the refusal of the organization scope for a Member', async () => {
+    api.json('GET', '/api/v1/sandbox/compute-activity', 403, errorBody('forbidden', "The organization's compute activity is for its Owners and Administrators."));
+    const err = await client().sandboxes.computeActivity({ scope: 'organization' }).catch((e) => e);
+    expect(err).toBeInstanceOf(PermissionDeniedError);
+    expect(err.code).toBe('forbidden');
+    expect(err.status).toBe(403);
+  });
+});
+
+describe('sandbox network hosts', () => {
+  it('adds hosts at once and answers the refused ones', async () => {
+    api.json('POST', '/api/v1/sandbox/instances/{}/network/hosts', 200, {
+      added: ['huggingface.co'], already_in_force: ['registry.npmjs.org'], refused: [{ host: '1.2.3.4', code: 'host_invalid', reason: 'an IP address' }], applied: true,
+      notices: [{ kind: 'network_hosts_added', severity: 'info', message: 'Added' }],
+      network: { sandbox_id: 'sb', mode: 'allowlist', hosts_in_force: ['huggingface.co', 'registry.npmjs.org'], limits: { max_added_hosts: 32 } },
+    });
+    const r = await client().sandboxes.addHosts('sb', ['huggingface.co', 'registry.npmjs.org', '1.2.3.4'], { region: 'us' });
+    expect(body(0)).toEqual({ hosts: ['huggingface.co', 'registry.npmjs.org', '1.2.3.4'] });
+    expect(r.added).toEqual(['huggingface.co']);
+    expect(r.alreadyInForce).toEqual(['registry.npmjs.org']);
+    expect(r.refused[0].code).toBe('host_invalid');
+    expect(r.network?.maxAddedHosts).toBe(32);
+  });
+
+  it('reads the network and removes a host', async () => {
+    api.json('GET', '/api/v1/sandbox/instances/{}/network', 200, {
+      sandbox_id: 'sb', mode: 'allowlist', can_add: true, organization_hosts: ['registry.npmjs.org'],
+      added: [{ host: 'huggingface.co', person_id: 'u', agent: 'mcp_connector:ssmcp_x', created_at: '2026-12-13T00:00:00Z', in_force: true }],
+      hosts_in_force: ['huggingface.co', 'registry.npmjs.org'], how_to_add: 'any public host',
+    });
+    api.on('DELETE', '/api/v1/sandbox/instances/{}/network/hosts/{}', (_req, res) => void res.writeHead(204).end());
+    const n = await client().sandboxes.network('sb', { region: 'us' });
+    expect(n.added[0]).toMatchObject({ host: 'huggingface.co', agent: 'mcp_connector:ssmcp_x', inForce: true });
+    expect(n.howToAdd).toBe('any public host');
+    await client().sandboxes.removeHost('sb', 'huggingface.co', { region: 'us' });
+    expect(api.requests[1].path).toBe('/api/v1/sandbox/instances/sb/network/hosts/huggingface.co');
+  });
+});
+
 describe('run traces', () => {
   const summary = { trace_id: 'a'.repeat(32), start_time: '2026-11-18T00:00:00Z', end_time: '2026-11-18T00:01:00Z', duration_ms: 60000, spans: 2, errors: 1, sandboxes: ['sb'], vcpu_hours: 0.1, usd: 0.02, status: 'error' };
   const span = {
@@ -430,6 +523,27 @@ describe('workspaces', () => {
     expect(api.requests[3].path).toBe(`/api/v1/orgs/${ORG}/workspaces/w-1`);
   });
 
+  it('runs a command waited or in the background, reads its output and stops it', async () => {
+    api.json('POST', '/api/v1/orgs/{}/workspaces/{}/exec', 200, { exit_code: 0, stdout: 'ok\n', stderr: '', duration_ms: 4 });
+    const c = client();
+    expect(await c.workspaces.exec('w-1', { command: ['true'] })).toMatchObject({ exitCode: 0, stdout: 'ok\n', durationMs: 4 });
+    expect(body()).toEqual({ command: ['true'] });
+    api.json('POST', '/api/v1/orgs/{}/workspaces/{}/exec', 202, { run_id: 'r-1', workspace_id: 'w-1', state: 'running', timeout_sec: 1800 });
+    expect(await c.workspaces.execBackground('w-1', { command: ['make'], timeoutSec: 1800 })).toEqual({ runId: 'r-1', workspaceId: 'w-1', state: 'running', timeoutSec: 1800 });
+    expect(body(1)).toEqual({ command: ['make'], timeout_sec: 1800, wait: false });
+    api.json('GET', '/api/v1/orgs/{}/workspaces/{}/runs/{}/output', 200, {
+      running: false,
+      run: { run_id: 'r-1', state: 'exited', exit_code: 2, stdout_bytes: 10, stderr_bytes: 0 },
+      view: { kind: 'errors', stream: 'both', lines: [{ stream: 'stdout', n: 3, text: 'main.go:1: x', match: true, rule: 'go_compile' }], total_lines: { stdout: 3, stderr: 0 }, match_count: 1, truncated: false },
+    });
+    const out = await c.workspaces.runOutput('w-1', 'r-1', { view: { kind: 'errors', maxMatches: 5 }, waitSec: 20 });
+    expect(Object.fromEntries(api.requests[2].query)).toEqual({ view: 'errors', max_matches: '5', wait: '20' });
+    expect(out).toMatchObject({ running: false, run: { runId: 'r-1', state: 'exited', exitCode: 2 }, view: { matchCount: 1, lines: [{ n: 3, rule: 'go_compile' }] } });
+    api.json('POST', '/api/v1/orgs/{}/workspaces/{}/runs/{}/stop', 200, { run_id: 'r-1', stopped: false, already_ended: true });
+    expect(await c.workspaces.stopRun('w-1', 'r-1')).toEqual({ stopped: false, alreadyEnded: true });
+    await expect(c.workspaces.execBackground('w-1', { command: [] })).rejects.toThrow(TypeError);
+  });
+
   it('builds the open-in-IDE link', async () => {
     api.json('GET', '/api/v1/orgs/{}/workspaces/{}/open', 200, { ide: 'vscode', kind: 'deeplink', url: 'vscode://x', ssh_host: 'h', folder: '/home/u', requires: ['config-ssh'] });
     const l = await client().workspaces.openLink('w-1', 'vscode');
@@ -492,6 +606,38 @@ describe('build hosts and lab hosts', () => {
     expect(api.requests.at(-1)!.path).toBe(`/api/v1/orgs/${ORG}/build/pools/p-1/caches/npm`);
   });
 
+  it('runs a command on a lease host, in the background, and reads its log', async () => {
+    let n = 0;
+    api.on('POST', '/api/v1/orgs/{}/build/leases/{}/exec', (_r, res) => {
+      n++;
+      if (n === 1) {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ run_id: 'r-1', lease_id: 'l-1', exit_code: 2, stdout: 'ok\n', stderr: 'FAIL\n', duration_ms: 9, run: { id: 'r-1', lease_id: 'l-1', state: 'finished', exit_code: 2 } }));
+      } else {
+        res.writeHead(202, { 'Content-Type': 'application/json' }).end(JSON.stringify({ run_id: 'r-2', lease_id: 'l-1', state: 'started', background: true, run: { id: 'r-2', lease_id: 'l-1', state: 'started' } }));
+      }
+    });
+    api.json('GET', '/api/v1/orgs/{}/build/leases/{}/runs/{}/output', 200, { run: { id: 'r-2', lease_id: 'l-1', state: 'finished', exit_code: 1 }, running: false, log_stored: false, note: 'output not stored (log_scrub_unavailable)', view: { kind: 'errors', stream: 'log', lines: [{ stream: 'log', n: 3, text: 'FAIL pkg/b' }], total_lines: { stdout: 4, stderr: 0 } } });
+    const c = client();
+    expect(await c.buildHosts.exec('l-1', ['go', 'test', './...'], { cwd: 'src', timeoutSec: 60 })).toMatchObject({ runId: 'r-1', exitCode: 2, stdout: 'ok\n', stderr: 'FAIL\n', run: { state: 'finished' } });
+    expect(body()).toEqual({ command: ['go', 'test', './...'], cwd: 'src', timeout_sec: 60 });
+    expect(await c.buildHosts.execBackground('l-1', ['make'])).toMatchObject({ id: 'r-2', state: 'started' });
+    expect(body(1)).toEqual({ command: ['make'], wait: false });
+    const out = await c.buildHosts.runOutput('l-1', 'r-2', { view: { kind: 'errors' } });
+    expect(out).toMatchObject({ running: false, logStored: false, note: 'output not stored (log_scrub_unavailable)', run: { id: 'r-2', exitCode: 1 }, view: { kind: 'errors', lines: [{ n: 3, text: 'FAIL pkg/b' }] } });
+    expect(api.requests[2].query.get('view')).toBe('errors');
+    await expect(c.buildHosts.exec('l-1', [])).rejects.toThrow('the command is empty');
+  });
+
+  it('lets a waited lease exec last as long as its command, not the client request timeout', async () => {
+    api.on('POST', '/api/v1/orgs/{}/build/leases/{}/exec', async (_r, res) => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ run_id: 'r-1', lease_id: 'l-1', exit_code: 0, stdout: 'done\n' }));
+    });
+    const c = new Sandscale({ apiKey: 'ssk_test', baseUrl: api.url, orgId: ORG, regionUrls: { us: api.url }, timeoutMs: 100, maxRetries: 0 });
+    expect((await c.buildHosts.exec('l-1', ['make'])).stdout).toBe('done\n');
+    expect((await c.buildHosts.exec('l-1', ['make'], { timeoutSec: 5 })).stdout).toBe('done\n');
+  });
+
   it('lists, reads and revokes lab hosts', async () => {
     const host = { id: 'h-1', name: 'mac1', status: 'online', labels: { os: 'mac' }, pool_ids: ['p-1'], max_leases: 2, disabled: false, hostname: 'mac1.lan', os: 'darwin', arch: 'arm64', health: 'ok', active_leases: 1 };
     api.json('GET', '/api/v1/orgs/{}/build/lab-hosts', 200, { lab_hosts: [host] });
@@ -550,6 +696,40 @@ describe('account', () => {
     expect(b.balance.periodEnd).toEqual(new Date('2026-12-18T09:30:00Z'));
     expect(b.balance.resetsAt).toEqual(b.balance.periodEnd);
     expect(b.plans).toHaveLength(1);
+  });
+
+  it('reads the holiday boost', async () => {
+    api.json('GET', '/api/v1/orgs/{}/sandscale/billing/holiday-boost', 200, {
+      open: true, claimed: true, can_claim: false, reason: 'boost_person_claimed',
+      offer: { plan: 'pro', extra_hours: 3000, plan_hours: 1500, multiplier: 3, ends_at: '2027-01-03T23:59:00Z', headline: '3x hours', details: ['Concurrent boxes x2'],
+        before: { daily_hours: 15, max_boxes: 3, max_vcpu_per_box: 2, max_box_memory_gib: 4 }, fine_print: ['Ends 3 Jan 23:59 UTC'] },
+      retry_at: '2026-12-23T13:00:00Z',
+      claim: { plan: 'pro', extra_hours: 3000, used_hours: 10.5, left_hours: 2989.5, claimed_at: '2026-12-22T10:00:00Z', ends_at: '2027-01-03T23:59:00Z', active: true, daily_factor: 3, box_factor: 2, vcpu_factor: 2 },
+    });
+    const b = await client().account.holidayBoost();
+    expect(api.requests[0].path).toBe(`/api/v1/orgs/${ORG}/sandscale/billing/holiday-boost`);
+    expect(b).toMatchObject({ open: true, claimed: true, canClaim: false, reason: 'boost_person_claimed' });
+    expect(b.offer).toMatchObject({ plan: 'pro', extraHours: 3000, multiplier: 3, details: ['Concurrent boxes x2'] });
+    expect(b.claim).toMatchObject({ active: true, usedHours: 10.5, leftHours: 2989.5, boxFactor: 2 });
+    expect(b.claim?.endsAt).toEqual(new Date('2027-01-03T23:59:00Z'));
+    expect(b.offer?.before).toEqual({ dailyHours: 15, maxBoxes: 3, maxVcpuPerBox: 2, maxBoxMemoryGib: 4 });
+    expect(b.offer?.finePrint).toEqual(['Ends 3 Jan 23:59 UTC']);
+    expect(b.retryAt).toEqual(new Date('2026-12-23T13:00:00Z'));
+  });
+
+  it('reads the open source program', async () => {
+    api.json('GET', '/api/v1/orgs/{}/sandscale/billing/open-source-program', 200, {
+      applications: [{ id: 'a1', repository: 'acme/widget', github_username: 'acme', status: 'approved', renewal: false, requested_at: '2026-12-01T00:00:00Z', decided_at: '2026-12-02T00:00:00Z', decision_reason: 'Maintainer confirmed.' }],
+      program: { id: 'p1', repository: 'acme/widget', term_start: '2026-12-02T00:00:00Z', term_end: '2027-06-02T00:00:00Z', benefit: 'trial', after_end: 'free', live: true, renewed: false },
+      guide: [{ key: 'repo_age', text: 'The repository is 12 months old or more.' }], benefit_months: 6, notice_days: 14, can_apply: false, apply_refusal: 'oss_program_live', renewal: false,
+    });
+    const s = await client().account.openSourceProgram();
+    expect(api.requests[0].path).toBe(`/api/v1/orgs/${ORG}/sandscale/billing/open-source-program`);
+    expect(s).toMatchObject({ canApply: false, applyRefusal: 'oss_program_live', benefitMonths: 6, renewal: false });
+    expect(s.applications[0]).toMatchObject({ repository: 'acme/widget', status: 'approved', decisionReason: 'Maintainer confirmed.' });
+    expect(s.program).toMatchObject({ benefit: 'trial', afterEnd: 'free', live: true });
+    expect(s.program?.termEnd).toEqual(new Date('2027-06-02T00:00:00Z'));
+    expect(s.guide).toHaveLength(1);
   });
 
   it('reads the published table\'s keys of an offer', async () => {
@@ -680,6 +860,24 @@ describe('keepAwake and prepare', () => {
 });
 
 describe('error codes become typed errors', () => {
+  it('maps image_updating to a retryable ImageUpdatingError; a start is retried only with its one Idempotency-Key', async () => {
+    api.json('POST', '/api/v1/sandbox/instances', 503, errorBody('image_updating', 'Sandscale is updating the builtin:node image'), { 'Retry-After': '30' });
+    const err = await client().sandboxes.create({ template: 'builtin:node' }).catch((e) => e);
+    expect(err).toBeInstanceOf(ImageUpdatingError);
+    expect(err).toBeInstanceOf(ServiceUnavailableError);
+    expect(err.retryable).toBe(true);
+    expect(err.retryAfterMs).toBe(30000);
+    expect(err.code).toBe('image_updating');
+    // Nothing was started (technical-issue #40), and every start carries an Idempotency-Key of
+    // its own (technical-issue #28), so the SDK asks again after Retry-After with the same key:
+    // a retry can never start a second box.
+    const keys = api.requests.map((r) => r.headers['idempotency-key']);
+    expect(keys.length).toBeGreaterThan(1);
+    expect(new Set(keys).size).toBe(1);
+    expect(keys[0]).toBeTruthy();
+    expect(sleeps.every((ms) => ms === 30000)).toBe(true);
+  });
+
   it('maps sandbox_waking to a retryable SandboxWakingError with Retry-After', async () => {
     api.json('POST', '/api/v1/sandbox/instances/{}/exec', 503, errorBody('sandbox_waking', 'the sandbox is resuming'), { 'Retry-After': '2' });
     const err = await client().sandboxes.run('sb', ['true']).catch((e) => e);
@@ -727,7 +925,7 @@ describe('error codes become typed errors', () => {
     // Build Hosts carries the same fields in details.
     const pool = parseErrorBody(403, 'Forbidden', JSON.stringify({ error: { code: 'feature_not_in_plan', message: 'Your own cloud account (BYOC) is on the Enterprise plan.', details: { field: 'backend', feature: 'sandscale.byoc', plan: 'enterprise', plan_name: 'Enterprise' } } }), new Headers());
     expect(pool).toBeInstanceOf(EntitlementError);
-    expect((pool as EntitlementError).planRefusal).toMatchObject({ feature: 'sandscale.byoc', plan: 'enterprise', planName: 'Enterprise' });
+    expect(pool.planRefusal).toMatchObject({ feature: 'sandscale.byoc', plan: 'enterprise', planName: 'Enterprise' });
     api.json('POST', '/api/v1/sandbox/instances/{}/ports/{}/preview-links', 403, errorBody('public_preview_not_in_plan', 'upgrade'));
     expect(await client().sandboxes.createPreviewLink('sb', 1, { visibility: 'public' }).catch((e) => e)).toBeInstanceOf(EntitlementError);
   });
@@ -761,9 +959,75 @@ describe('lease and vault plan limits', () => {
     expect(api.requests).toHaveLength(1);
   });
 
+  it('a lease during the new-account ramp is a FreeNewAccountLimitError with its lift and end', async () => {
+    api.json('POST', '/api/v1/orgs/{}/build/pools/{}/leases', 429, errorBody('free_new_account_limit', 'New accounts take no build host leases in their first days.',
+      { details: { limit: 'ramp_leases', allowed: 0, used: 0, plan: 'free', ramp_ends_at: '2026-12-13T10:00:00Z', lift: ['github_account'], lift_github_min_age_days: 90 } }));
+    const err = await client().buildHosts.start('p').catch((e) => e);
+    expect(err).toBeInstanceOf(FreeNewAccountLimitError);
+    expect(err.fairUse.limit).toBe('ramp_leases');
+    expect(err.lift).toEqual(['github_account']);
+    expect(err.rampEndsAt).toEqual(new Date('2026-12-13T10:00:00Z'));
+  });
+
   it('lease_not_in_plan is an entitlement error', async () => {
     api.json('POST', '/api/v1/orgs/{}/build/pools/{}/leases', 402, errorBody('lease_not_in_plan', 'misconfigured'));
     expect(await client().buildHosts.start('p').catch((e) => e)).toBeInstanceOf(EntitlementError);
+  });
+});
+
+describe('private networks', () => {
+  const member = { sandbox_id: 'sb', status: 'running', joined_at: '2026-12-01T00:00:00Z', services: [{ name: 'db', port: 5432 }], bytes_in_today: 2048, bytes_out_today: 10 };
+
+  it('creates and forks with the private network fields', async () => {
+    api.json('POST', '/api/v1/sandbox/instances', 201, { id: 'sb', status: 'running' });
+    api.json('POST', '/api/v1/sandbox/instances/{}/fork', 200, { id: 'f', status: 'done', started: 1, children: [] });
+    const c = client();
+    await c.sandboxes.create({ privateNetwork: true, services: [{ name: 'db', port: 5432 }] });
+    expect(body(0)).toEqual({ private_network: true, services: [{ name: 'db', port: 5432 }] });
+    await c.sandboxes.fork('sb', { count: 2, privateNetwork: false });
+    expect(body(1)).toEqual({ count: 2, private_network: false });
+  });
+
+  it('joins, leaves and sets services', async () => {
+    api.json('POST', '/api/v1/sandbox/instances/{}/private-network', 200, { sandbox_id: 'sb', network_id: 'u:me', scope: 'own_boxes', joined_at: '2026-12-01T00:00:00Z' });
+    api.json('DELETE', '/api/v1/sandbox/instances/{}/private-network', 200, { sandbox_id: 'sb' });
+    api.json('PUT', '/api/v1/sandbox/instances/{}/services', 200, { sandbox_id: 'sb', network_id: 'u:me', services: [{ name: 'api', port: 8080 }], reaches: [] });
+    api.json('GET', '/api/v1/sandbox/instances/{}/services', 200, {
+      sandbox_id: 'sb', network_id: 'u:me', services: [], reaches: [{ names: ['db.me.internal'], address: '127.77.0.1', port: 5432, sandbox_id: 'sb2' }],
+    });
+    const c = client();
+    const m = await c.sandboxes.joinPrivateNetwork('sb');
+    expect(m).toMatchObject({ sandboxId: 'sb', networkId: 'u:me', scope: 'own_boxes' });
+    expect(m.joinedAt?.toISOString()).toBe('2026-12-01T00:00:00.000Z');
+    expect((await c.sandboxes.leavePrivateNetwork('sb')).networkId).toBeUndefined();
+    const set = await c.sandboxes.setServices('sb', [{ name: 'api', port: 8080 }]);
+    expect(body(2)).toEqual({ services: [{ name: 'api', port: 8080 }] });
+    expect(set.services).toEqual([{ name: 'api', port: 8080 }]);
+    expect((await c.sandboxes.services('sb')).reaches).toEqual([{ names: ['db.me.internal'], address: '127.77.0.1', port: 5432, sandboxId: 'sb2' }]);
+  });
+
+  it('lists, reads, kills, lifts and sets the policy', async () => {
+    api.json('GET', '/api/v1/sandbox/private-networks', 200, { organization_killed: false, networks: [{ network_id: 'u:me', scope: 'own_boxes', killed: false, members: [member] }] });
+    api.json('GET', '/api/v1/sandbox/private-networks/{}', 200, { network_id: 'u:me', scope: 'own_boxes', killed: true, members: [] });
+    api.json('POST', '/api/v1/sandbox/private-networks/{}/kill', 200, { network_id: 'u:me', killed: true });
+    api.json('DELETE', '/api/v1/sandbox/private-networks/{}/kill', 200, { network_id: 'u:me', killed: false });
+    api.json('POST', '/api/v1/sandbox/private-networks:kill-all', 200, { killed: true });
+    api.json('DELETE', '/api/v1/sandbox/private-networks:kill-all', 200, { killed: false });
+    api.json('GET', '/api/v1/sandbox/policy/private-network', 200, { mode: 'off', wider_peers: false, projects: {}, plan_scope: 'own_boxes', available: true });
+    api.json('PUT', '/api/v1/sandbox/policy/private-network', 200, { mode: 'own_boxes', wider_peers: false, projects: { p1: 'off' }, plan_scope: 'own_boxes', available: true });
+    const c = client();
+    const list = await c.privateNetworks.list();
+    expect(list.networks[0].members[0]).toMatchObject({ sandboxId: 'sb', bytesInToday: 2048, services: [{ name: 'db', port: 5432 }] });
+    expect((await c.privateNetworks.get('u:me')).killed).toBe(true);
+    await c.privateNetworks.kill('u:me', { reason: 'incident' });
+    expect(body(2)).toEqual({ reason: 'incident' });
+    await c.privateNetworks.lift('u:me');
+    await c.privateNetworks.killAll();
+    await c.privateNetworks.liftAll();
+    expect((await c.privateNetworks.getPolicy()).planScope).toBe('own_boxes');
+    const p = await c.privateNetworks.setPolicy({ mode: 'own_boxes', projects: { p1: 'off' } });
+    expect(body(7)).toEqual({ mode: 'own_boxes', wider_peers: false, projects: { p1: 'off' } });
+    expect(p.projects).toEqual({ p1: 'off' });
   });
 });
 

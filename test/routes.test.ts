@@ -20,6 +20,10 @@ export const ROUTES = [
   'POST /api/v1/sandbox/instances',
   'GET /api/v1/sandbox/instances',
   'GET /api/v1/sandbox/activity',
+  'GET /api/v1/sandbox/compute-activity',
+  'GET /api/v1/sandbox/instances/{}/network',
+  'POST /api/v1/sandbox/instances/{}/network/hosts',
+  'DELETE /api/v1/sandbox/instances/{}/network/hosts/{}',
   'GET /api/v1/sandbox/instances/{}',
   'DELETE /api/v1/sandbox/instances/{}',
   'POST /api/v1/sandbox/instances/{}/pause',
@@ -51,6 +55,9 @@ export const ROUTES = [
   'POST /api/v1/sandbox/instances/{}/ports/{}/preview-links',
   'POST /api/v1/sandbox/volumes',
   'GET /api/v1/sandbox/volumes',
+  'GET /api/v1/sandbox/integrations/discord/connections',
+  'GET /api/v1/sandbox/integrations/discord/guilds/{}/channels',
+  'POST /api/v1/sandbox/integrations/discord/messages',
   'GET /api/v1/sandbox/volumes/{}',
   'DELETE /api/v1/sandbox/volumes/{}',
   'POST /api/v1/sandbox/instances/{}/volumes',
@@ -81,6 +88,30 @@ export const ROUTES = [
   'POST /api/v1/sandbox/webhooks/{}/test',
   'GET /api/v1/sandbox/webhooks/{}/deliveries',
   'POST /api/v1/sandbox/webhooks/{}/deliveries/{}/redeliver',
+  'GET /api/v1/network/overview',
+  'GET /api/v1/network/effective',
+  'POST /api/v1/network/check',
+  'GET /api/v1/network/presets',
+  'GET /api/v1/network/boxes/{}/{}',
+  'POST /api/v1/network/boxes/{}/{}/check',
+  'GET /api/v1/network/agent-hosts',
+  'GET /api/v1/network/traffic',
+  'GET /api/v1/network/people',
+  'GET /api/v1/me/network-defaults',
+  'PUT /api/v1/me/network-defaults/{}',
+  'DELETE /api/v1/me/network-defaults/{}',
+  'GET /api/v1/network/settings',
+  'PUT /api/v1/network/settings/org',
+  'DELETE /api/v1/network/settings/org',
+  'PUT /api/v1/network/settings/services/{}',
+  'DELETE /api/v1/network/settings/services/{}',
+  'PUT /api/v1/network/settings/projects/{}',
+  'DELETE /api/v1/network/settings/projects/{}',
+  'PUT /api/v1/network/settings/teams/{}',
+  'DELETE /api/v1/network/settings/teams/{}',
+  'PUT /api/v1/network/settings/people/{}',
+  'DELETE /api/v1/network/settings/people/{}',
+  'PUT /api/v1/orgs/{}/workspaces/{}/network',
 ];
 
 describe('route contract', () => {
@@ -128,6 +159,10 @@ describe('route contract', () => {
     await c.sandboxes.create({ region: 'us' });
     await c.sandboxes.list();
     await c.sandboxes.activity();
+    await c.sandboxes.computeActivity();
+    await c.sandboxes.network('x');
+    await c.sandboxes.addHosts('x', ['huggingface.co']);
+    await c.sandboxes.removeHost('x', 'huggingface.co');
     await c.sandboxes.get('x');
     await c.sandboxes.stop('x');
     await c.sandboxes.pause('x');
@@ -162,6 +197,9 @@ describe('route contract', () => {
     await c.sandboxes.previewUrl('x', 3000);
     const handle = await c.sandboxes.startCommand('x', ['true']);
     await handle.wait();
+    await c.sandboxes.discordConnections();
+    await c.sandboxes.discordChannels('1200000000000000001');
+    await c.sandboxes.postDiscordMessage('1200000000000000001', '1300000000000000001', 'done');
     await c.volumes.create('deps', { maxBytes: 1 });
     await c.volumes.list();
     await c.volumes.get('v');
@@ -200,6 +238,30 @@ describe('route contract', () => {
     await c.search('return api.find("box")');
     await c.codePolicy.get();
     await c.codePolicy.set([]);
+    await c.network.overview();
+    await c.network.effective({ service: 'workspaces' });
+    await c.network.check('pypi.org', 443);
+    await c.network.presets();
+    await c.network.box('sandbox', 'x');
+    await c.network.boxCheck('workspace', 'w', 'pypi.org');
+    await c.network.agentHosts({ boxKind: 'sandbox', boxId: 'x' });
+    await c.network.traffic({ groupBy: 'host' });
+    await c.network.people();
+    await c.network.defaults.get();
+    await c.network.defaults.set('sandboxes', { mode: 'none' });
+    await c.network.defaults.clear('sandboxes');
+    await c.network.settings.get();
+    await c.network.settings.set('org', undefined, { mode: 'allowlist' });
+    await c.network.settings.clear('org');
+    await c.network.settings.set('service', 'workstations', { mode: 'none' });
+    await c.network.settings.clear('service', 'workstations');
+    await c.network.settings.set('project', 'p', { mode: 'none' });
+    await c.network.settings.clear('project', 'p');
+    await c.network.settings.set('team', 't', { mode: 'none' });
+    await c.network.settings.clear('team', 't');
+    await c.network.settings.set('person', 'u', { mode: 'none' });
+    await c.network.settings.clear('person', 'u');
+    await c.network.openWorkspace('w');
     const called = new Set(api.requests.map((r) => r.route.replace(/\/orgs\/[^/]+/, '/orgs/{}')));
     expect([...called].sort()).toEqual([...ROUTES].sort());
   });

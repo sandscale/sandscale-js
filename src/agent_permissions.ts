@@ -23,6 +23,8 @@ export interface AgentApproval {
   route: string;
   path: string;
   query?: string;
+  /** The request in words from Keystone's action catalogue ("Terminate a sandbox (sbx_4b1d9e)"); undefined when it names none. */
+  title?: string;
   /** A redacted preview of the body (the body itself is never stored). */
   preview: Raw;
   category: string;
@@ -76,6 +78,7 @@ function toApproval(raw: Raw): AgentApproval {
     route: str(raw.route),
     path: str(raw.path),
     query: optStr(raw.query),
+    title: optStr(raw.title),
     preview: rec(raw.preview),
     category: str(raw.category),
     reason: str(raw.reason),

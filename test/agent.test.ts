@@ -123,11 +123,16 @@ describe('idempotent create', () => {
     expect(JSON.parse(api.requests[0]!.body)).toEqual({ network: 'none' });
   });
 
-  it('does not retry a start without a key', async () => {
+  it('gives a start without a key one of its own, the same on every retry of it (technical-issue #28)', async () => {
     api.json('POST', '/api/v1/sandbox/instances', 503, { error: { code: 'service_unavailable', message: 'retry' } });
-    await expect(client().sandboxes.create({})).rejects.toBeInstanceOf(ServerError);
-    expect(api.requests).toHaveLength(1);
-    expect(api.requests[0]!.headers['idempotency-key']).toBeUndefined();
+    const c = client();
+    await expect(c.sandboxes.create({})).rejects.toBeInstanceOf(ServerError);
+    const first = api.requests.map((r) => r.headers['idempotency-key']);
+    expect(first.length).toBeGreaterThan(1);
+    expect(first[0]).toMatch(/^create-[0-9a-f]{32}$/);
+    expect(new Set(first).size).toBe(1);
+    await expect(c.sandboxes.create({})).rejects.toBeInstanceOf(ServerError);
+    expect(api.requests[first.length]!.headers['idempotency-key']).not.toBe(first[0]);
   });
 
   it('carries the refusal detail (the next step) on the error', async () => {

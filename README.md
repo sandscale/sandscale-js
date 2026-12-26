@@ -90,7 +90,7 @@ region does not hide the others.
 | `caches` | `list`, `delete` |
 | `workspaces` | `list`, `get`, `start`, `stop`, `connectInfo` |
 | `buildHosts` | `listPools`, `list`, `get`, `start` (take a lease of a pool), `stop` (release it), `connectInfo`, `sshCertificate` |
-| `sandboxes` | `create`, `get`, `list`, `run` (live stdout and stderr, exit code), `logs`, `writeFile`, `readFile`, `listFiles`, `pause`, `resume`, `snapshot`, `listSnapshots`, `stop`, `exposePort`, `listPorts`, `closePort`, `createPreviewLink`, `listPreviewLinks`, `revokePreviewLink`, `sshInfo`, `sshCertificate` |
+| `sandboxes` | `create`, `createMany` (many from one snapshot), `get`, `list`, `run` (live stdout and stderr, exit code), `logs`, `writeFile`, `readFile`, `listFiles`, `pause`, `resume`, `snapshot`, `listSnapshots`, `stop`, `exposePort`, `listPorts`, `closePort`, `createPreviewLink`, `listPreviewLinks`, `revokePreviewLink`, `sshInfo`, `sshCertificate` |
 | `snapshots` | `list` (with the quota used), `get`, `delete` |
 | `templates` | `create`, `list`, `get`, `delete`, `buildStatus` |
 | `policy` | `get`, `set` (limits, egress allowlist, presets) |
@@ -102,6 +102,7 @@ region does not hide the others.
 | `labHosts` | `list`, `get`, `revoke` |
 | `agentCloud` | `createTask`, `listTasks`, `getTask`, `cancelTask` |
 | `account` | `billing`, `changePlan`, `cancelPendingPlanChange`, `setOverage`, `checkout`, `usage`, `regions`, `listApiKeys`, `createApiKey`, `rotateApiKey`, `deleteApiKey` |
+| `network` | `overview`, `effective`, `check`, `presets`, `box` (what a sandbox, workspace, workstation or lease can reach and why), `boxCheck`, `agentHosts`, `traffic`, `people`, `setWorkspace`, `openWorkspace`, `closeWorkspace`; `network.defaults` (`get`, `set`, `clear`: your own); `network.settings` (`get`, `set`, `clear`: administrators). See https://docs.sandscale.dev |
 
 `sandboxes.create` takes `template` (an organization template or a built-in: `BUILTIN_TEMPLATES`
 lists `builtin:base`, `builtin:python`, `builtin:node`, `builtin:go`, `builtin:go-postgres` (Go with PostgreSQL 17 running on 127.0.0.1:5432, `TEST_DATABASE_URL` set), `builtin:java`, `builtin:rust`, `builtin:ruby`, `builtin:php`, `builtin:dotnet`, `builtin:datascience`, the service templates `builtin:postgres`, `builtin:redis` and `builtin:mysql`, and `builtin:minimal`; the default
@@ -305,8 +306,24 @@ never retried. Calls that change something (`POST`, `PUT`, `DELETE`) are sent on
   every region, a credential of one region is refused in another with `wrong_region`
   (`RegionError`, with `region`).
 - **Vault environment on sandboxes** needs a server with `vault_env`
-  (see the Vault environment docs at https://sandscale.dev/docs). A server from before it ignores the
+  (see the Vault environment docs at https://docs.sandscale.dev). A server from before it ignores the
   field, so the sandbox starts without those variables.
+
+## Compute activity
+
+`sandboxes.computeActivity({ days, scope })` reads what you did on compute per UTC day (sandbox
+commands and starts, batch runs, workspace sessions and commands, workstation sessions, build host
+leases and jobs, agent runs) with the vCPU-hours each day used, in one region
+(`GET /api/v1/sandbox/compute-activity`; `sandboxes.activity()` still counts sandbox commands only).
+`days` is 1 to 371 (365 by default). `scope: 'organization'` counts everyone in the organization for
+Owners and Administrators, naming no person; a Member gets a `PermissionDeniedError` with code
+`forbidden`. The answer carries every console filter (`groups`: all, sandboxes, workspaces,
+workstations, build_hosts) with the server's own headline, busiest day and tooltip words.
+
+```ts
+const a = await sandscale.sandboxes.computeActivity({ days: 30 });
+for (const d of a.groups[0].days) console.log(d.date, d.summary);
+```
 
 ## Tests
 

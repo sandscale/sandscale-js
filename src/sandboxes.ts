@@ -1,6 +1,7 @@
 // Copyright 2026 Neural Inverse
 // SPDX-License-Identifier: Apache-2.0
 
+import { toMembership, toServices, type PrivateNetworkMembership, type PrivateService, type PrivateServices } from './private_network.js';
 import { CommandHandle, SandboxHandle, type CommandInfo, type FileInfo, type FileListing, type ForkPage, type SandboxLifetime, type SandboxMetrics, type WriteEntry } from './handle.js';
 import { SandboxWakingError, SandscaleError, ServerError } from './errors.js';
 import { enc, type CallOptions, type Region, type Transport } from './http.js';
@@ -12,7 +13,7 @@ import {
   PROCESS_START_SCRIPT,
   PROCESS_WAIT_PORT_SCRIPT,
 } from './processes.js';
-import type { CreatePreviewLinkOptions, ExposePortOptions, PortExposure, PreviewLink, SandboxSshCertificate, SandboxSshInfo } from './models.js';
+import type { CreatePreviewLinkOptions, ExposePortOptions, PortExposure, PreviewLink, PublicPreviewPolicy, PublicPreviewStatus, SandboxSshCertificate, SandboxSshInfo } from './models.js';
 import type {
   AttachVolumeOptions,
   BatchCommand,
@@ -21,6 +22,7 @@ import type {
   Notice,
   CacheOptions,
   CacheResult,
+  CreateManyOptions,
   CreateSandboxOptions,
   DetachVolumeOptions,
   FileEntry,
@@ -30,22 +32,44 @@ import type {
   ListSandboxesOptions,
   OutputChunk,
   RegionPage,
+  RepoCheckout,
   RunBatchOptions,
   RunOptions,
   RunResult,
+  QueuedStart,
   Sandbox,
   SandboxActivity,
   SandboxActivityOptions,
+  ComputeActivity,
+  ComputeActivityGroup,
+  ComputeActivityOptions,
+  ComputeActivityScope,
+  AddHostsResult,
+  SandboxNetwork,
   Snapshot,
+  SnapshotBatch,
   Volume,
   VolumeAttachment,
 } from './types.js';
+import { LiveOutput } from './live.js';
+import {
+  fillUploadLink,
+  requestUploadLink,
+  uploadFolder,
+  type UploadFolderOptions,
+  type UploadFolderResult,
+  type UploadLink,
+  type UploadLinkOptions,
+  type UploadLinkResult,
+} from './upload.js';
 
 // The server waits for the command up to its timeout plus a 30 s worker margin.
 const EXEC_MARGIN_SECONDS = 30;
 /** The longest a batch may take as a whole (the server's bound, batch_too_long above it). */
 const BATCH_MAX_SECONDS = 3600 + 45;
 // keepAwake retries a sandbox that is still waking this often, waiting at most this long each time.
+/** How long `createMany` waits for its answer: the server bounds the whole batch to 4 minutes. */
+const SNAPSHOT_BATCH_TIMEOUT_MS = 5 * 60_000;
 const WAKING_RETRIES = 3;
 const WAKING_MAX_WAIT_MS = 10_000;
 
@@ -77,6 +101,20 @@ export interface ProcessLogs {
   /** Pass as `offset` to read on from here. */
   nextOffset: number;
   logBytes: number;
+}
+
+/** The error code of a command sent to a box still restoring its /workspace from a snapshot. */
+export const SANDBOX_RESTORING = 'sandbox_restoring';
+/** The end reason of a box whose /workspace could not be restored from its snapshot. */
+export const END_RESTORE_FAILED = 'restore_failed';
+/** How long a long create, snapshot or batch is waited on by default. */
+const LONG_WAIT_DEFAULT_SECONDS = 1800;
+/** How long a command keeps retrying a box that is still restoring. */
+const RESTORING_RETRY_MS = 10 * 60_000;
+
+/** A key of one call's own: sent on that call and every retry of it, never on another call. */
+function callKey(kind: string): string {
+  return `${kind}-${randomHex(16)}`;
 }
 
 function randomHex(bytes: number): string {
@@ -257,6 +295,29 @@ export class Sandboxes {
     return { files: Number(raw.files ?? files.length), bytes: Number(raw.bytes ?? raw.size_bytes ?? 0) };
   }
 
+  /**
+   * A single-use upload link (5 minutes): fill it with one PUT of `contentType` and no credential,
+   * for example from a local tool. Only a person's own sign-in or an API key gets one.
+   */
+  async uploadLink(id: string, options: UploadLinkOptions = {}): Promise<UploadLink> {
+    return requestUploadLink(this.t, id, { ...options, ...opts(options) });
+  }
+
+  /** Fills an upload link (no credential is sent). On 404 the link was refused: ask for a new one. */
+  async fillUploadLink(link: UploadLink, data: Uint8Array, options: CallOptions = {}): Promise<UploadLinkResult> {
+    return fillUploadLink(this.t, link, data, opts(options));
+  }
+
+  /**
+   * Uploads a local folder fast (Node.js): gzip tar archives of at most 64 MiB, each sent to its
+   * own upload link with no credential, unpacked into `dir` (default /workspace/project). `.git` is
+   * left out; the server applies the folder's .gitignore files and its secret file rules to every
+   * part. Files above 32 MiB are left out and listed in `tooLarge`.
+   */
+  async uploadFolder(id: string, localDir: string, options: UploadFolderOptions = {}): Promise<UploadFolderResult> {
+    return uploadFolder(this.t, id, localDir, options);
+  }
+
   /** CPU, memory and disk samples; `available` false with the server's reason where none are taken. */
   async metrics(id: string, options: CallOptions = {}): Promise<SandboxMetrics> {
     const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/instances/${enc(id)}/metrics`, ...opts(options) });
@@ -284,6 +345,7 @@ export class Sandboxes {
     const argv = typeof command === 'string' ? shellCommand(command) : command;
     const body: Raw = { command: argv, timeout_sec: options.timeoutSeconds ?? 60, wait: false };
     if (options.env !== undefined) body.env = options.env;
+    if (options.notifyAfterSeconds !== undefined) body.notify_after_sec = options.notifyAfterSeconds;
     if (options.workdir !== undefined) body.workdir = options.workdir;
     if (options.stdin !== undefined) body.stdin = toBase64(options.stdin);
     const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/exec`, json: body, ...opts(options) });
@@ -351,6 +413,9 @@ export class Sandboxes {
     };
     set('template_id', options.template);
     set('snapshot_id', options.snapshotId);
+    set('repo', options.repo);
+    set('ref', options.ref);
+    if (options.caches) body.caches = true;
     set('cpu_count', options.cpuCount);
     set('mem_mb', options.memoryMb);
     set('disk_mb', options.diskMb);
@@ -365,14 +430,100 @@ export class Sandboxes {
     set('name', options.name);
     set('labels', options.labels);
     set('metadata', options.metadata);
+    set('queue', options.queue);
+    set('priority', options.priority);
+    set('private_network', options.privateNetwork);
+    set('services', options.services);
     const raw = await this.t.request<Raw>({
       method: 'POST',
       path: '/api/v1/sandbox/instances',
       json: body,
-      idempotencyKey: options.idempotencyKey,
+      idempotencyKey: options.idempotencyKey ?? callKey('create'),
       ...opts(options),
     });
-    return toSandbox(raw, this.t.regionOf(options.region));
+    if (raw.queued && typeof raw.queued === 'object') {
+      return { id: '', status: 'queued', queued: toQueuedStart(raw.queued as Raw), raw, region: this.t.regionOf(options.region) };
+    }
+    const box = toSandbox(raw, this.t.regionOf(options.region));
+    if (box.status === 'restoring' && options.wait !== false) {
+      return this.waitRestored(box.id, options);
+    }
+    return box;
+  }
+
+  /**
+   * Waits until a box started from a snapshot has its /workspace restored (status `running`). A
+   * box the server ended because its restore failed throws with its end reason.
+   */
+  async waitRestored(id: string, options: CallOptions & { waitTimeoutSeconds?: number } = {}): Promise<Sandbox> {
+    const deadline = Date.now() + (options.waitTimeoutSeconds ?? LONG_WAIT_DEFAULT_SECONDS) * 1000;
+    for (let attempt = 0; ; attempt++) {
+      const box = await this.get(id, options);
+      if (box.status !== 'restoring') {
+        if (box.status === 'running') return box;
+        throw new SandscaleError(0, box.endReason === END_RESTORE_FAILED ? 'snapshot_restore_failed' : 'sandbox_ended',
+          `sandbox ${id} ended while its /workspace was restored from a snapshot: ${box.endSummary ?? box.statusReason ?? box.status}`);
+      }
+      if (Date.now() >= deadline || options.signal?.aborted) {
+        throw new SandscaleError(0, 'timeout', `sandbox ${id} is still restoring /workspace from snapshot ${box.restore?.snapshotId ?? ''}; read it again later`);
+      }
+      await this.t.sleep(Math.min(2000, 500 * 2 ** attempt));
+    }
+  }
+
+  /**
+   * Starts `count` (1 to 64) sandboxes from one snapshot in one call. Each box is admitted like a
+   * single start from the snapshot; nothing waits in the queue, so a box the plan's concurrent
+   * boxes, the region's capacity or any other check refuses is listed `failed` with its code:
+   * start the rest with another batch once boxes have ended. A whole batch is refused with an
+   * error: `snapshot_not_found`, `snapshot_not_ready`, `start_not_queueable`, `invalid_request`,
+   * `kill_switch_engaged`, `snapshot_restore_failed`, `snapshot_batches_busy` (with
+   * `retryAfterMs`), `queue_full`, `queue_unavailable` or `not_sandscale`. Never retried: it starts
+   * sandboxes.
+   */
+  async createMany(options: CreateManyOptions): Promise<SnapshotBatch> {
+    if (!options.snapshotId && !options.template) {
+      throw new SandscaleError(0, 'invalid_request', 'createMany starts sandboxes from a snapshot: set snapshotId, or template to a template made from a snapshot');
+    }
+    const body: Raw = { count: options.count };
+    const set = (key: string, value: unknown) => {
+      if (value !== undefined) body[key] = value;
+    };
+    set('snapshot_id', options.snapshotId);
+    set('template_id', options.template);
+    set('cpu_count', options.cpuCount);
+    set('mem_mb', options.memoryMb);
+    set('disk_mb', options.diskMb);
+    set('ttl_seconds', options.timeoutSeconds);
+    set('network', options.network);
+    set('image', options.image);
+    set('command', options.command);
+    set('name', options.name);
+    set('labels', options.labels);
+    set('metadata', options.metadata);
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: '/api/v1/sandbox/batches',
+      json: body,
+      // The server answers within about 20 seconds and bounds the whole batch to 4 minutes.
+      timeoutMs: SNAPSHOT_BATCH_TIMEOUT_MS,
+      // The batch runs once however often the call is sent (a retry after a timeout included).
+      idempotencyKey: options.idempotencyKey ?? callKey('batch'),
+      ...opts(options),
+    });
+    let batch = toSnapshotBatch(raw, this.t.regionOf(options.region));
+    if (batch.complete || options.wait === false) return batch;
+    // Still starting its boxes: read the batch until no start is dispatching.
+    const deadline = Date.now() + (options.waitTimeoutSeconds ?? LONG_WAIT_DEFAULT_SECONDS) * 1000;
+    for (let attempt = 0; !batch.complete; attempt++) {
+      if (Date.now() >= deadline || options.signal?.aborted) {
+        throw new SandscaleError(0, 'timeout', `batch ${batch.batchId} is still starting ${batch.starting} sandboxes; read it with sandboxes.batch`);
+      }
+      await this.t.sleep(Math.min(2000, 500 * 2 ** attempt));
+      const read = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/batches/${enc(batch.batchId)}`, ...opts(options) });
+      batch = toSnapshotBatch({ ...read, snapshot_id: raw.snapshot_id, complete: undefined, started: undefined, failed: undefined }, batch.region);
+    }
+    return batch;
   }
 
   async get(id: string, options: CallOptions = {}): Promise<Sandbox> {
@@ -428,6 +579,90 @@ export class Sandboxes {
       }),
       region: this.t.regionOf(options.region),
     };
+  }
+
+  /**
+   * What you did on compute (sandbox commands and starts, batch runs, workspace sessions and
+   * commands, workstation sessions, build host leases and jobs, agent runs) per UTC day, with the
+   * vCPU-hours each day used, in one region. `scope: 'organization'` counts everyone in the
+   * organization (no person is named) and is for Owners and Administrators: a Member gets a
+   * `PermissionDeniedError` with code `forbidden`; a credential that acts for no person gets
+   * `person_required`.
+   */
+  async computeActivity(options: ComputeActivityOptions = {}): Promise<ComputeActivity> {
+    const raw = await this.t.request<Raw>({
+      method: 'GET',
+      path: '/api/v1/sandbox/compute-activity',
+      query: { days: options.days, scope: options.scope },
+      ...opts(options),
+    });
+    const list = (v: unknown): Raw[] => (Array.isArray(v) ? (v as Raw[]) : []);
+    const scopeOf = (v: unknown): ComputeActivityScope => (v === 'organization' ? 'organization' : 'me');
+    return {
+      from: String(raw.from ?? ''),
+      to: String(raw.to ?? ''),
+      scope: scopeOf(raw.scope),
+      scopes: list(raw.scopes).map(scopeOf),
+      kinds: list(raw.kinds).map((k) => ({ kind: String(k.kind ?? ''), group: String(k.group ?? ''), label: String(k.label ?? '') })),
+      groups: list(raw.groups).map((g): ComputeActivityGroup => {
+        const b = g.busiest as Raw | undefined | null;
+        return {
+          id: String(g.id ?? '') as ComputeActivityGroup['id'],
+          label: String(g.label ?? ''),
+          total: Number(g.total ?? 0),
+          vcpuHours: Number(g.vcpu_hours ?? 0),
+          headline: String(g.headline ?? ''),
+          busiest: b ? { date: String(b.date ?? ''), count: Number(b.count ?? 0), text: String(b.text ?? '') } : undefined,
+          days: list(g.days).map((d) => ({
+            date: String(d.date ?? ''),
+            count: Number(d.count ?? 0),
+            kinds: Object.fromEntries(Object.entries((d.kinds ?? {}) as Raw).map(([k, n]) => [k, Number(n)])),
+            vcpuHours: Number(d.vcpu_hours ?? 0),
+            summary: String(d.summary ?? ''),
+          })),
+        };
+      }),
+      region: this.t.regionOf(options.region),
+    };
+  }
+
+  /** What the sandbox's network reaches now, the hosts added to it and by whom, and how to add more. */
+  async network(id: string, options: CallOptions = {}): Promise<SandboxNetwork> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/instances/${enc(id)}/network`, ...opts(options) });
+    return toSandboxNetwork(raw, this.t.regionOf(options.region));
+  }
+
+  /**
+   * Adds public hosts to this sandbox's allowlist and puts them in force at once, with no list and
+   * no approval. Only a sandbox started with network allowlist takes added hosts (its network mode
+   * never changes), and an agent or API key adds them only to its own person's sandboxes. At most
+   * 16 hosts per call and 32 per sandbox; addresses, ports, internal and reserved names are refused.
+   */
+  async addHosts(id: string, hosts: string[], options: CallOptions = {}): Promise<AddHostsResult> {
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: `/api/v1/sandbox/instances/${enc(id)}/network/hosts`,
+      json: { hosts },
+      ...opts(options),
+    });
+    const region = this.t.regionOf(options.region);
+    return {
+      added: strings(raw.added),
+      alreadyInForce: strings(raw.already_in_force),
+      refused: (Array.isArray(raw.refused) ? raw.refused : []).map((r) => {
+        const x = (r ?? {}) as Raw;
+        return { host: String(x.host ?? ''), code: String(x.code ?? ''), reason: String(x.reason ?? '') };
+      }),
+      applied: raw.applied !== false,
+      notices: toNotices(raw.notices),
+      network: raw.network ? toSandboxNetwork(raw.network as Raw, region) : undefined,
+      region,
+    };
+  }
+
+  /** Takes a host added to this sandbox away (the organization's own hosts are not removed here). */
+  async removeHost(id: string, host: string, options: CallOptions = {}): Promise<void> {
+    await this.t.request({ method: 'DELETE', path: `/api/v1/sandbox/instances/${enc(id)}/network/hosts/${enc(host)}`, ...opts(options) });
   }
 
   /** Stops the sandbox and releases it. */
@@ -503,10 +738,35 @@ export class Sandboxes {
   }
 
   /** Snapshots the sandbox's /workspace. Start a new sandbox from it with `create({snapshotId})`. */
-  async snapshot(id: string, options: CallOptions & { label?: string } = {}): Promise<Snapshot> {
+  async snapshot(
+    id: string,
+    options: CallOptions & { label?: string; idempotencyKey?: string; wait?: boolean; waitTimeoutSeconds?: number } = {},
+  ): Promise<Snapshot> {
     const json = options.label !== undefined ? { label: options.label } : undefined;
-    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/snapshot`, json, ...opts(options) });
-    return toSnapshot(raw, this.t.regionOf(options.region));
+    // One snapshot however often the call is sent: a retry after a timeout never takes another.
+    const raw = await this.t.request<Raw>({
+      method: 'POST',
+      path: `/api/v1/sandbox/instances/${enc(id)}/snapshot`,
+      json,
+      idempotencyKey: options.idempotencyKey ?? callKey('snapshot'),
+      ...opts(options),
+    });
+    let snap = toSnapshot(raw, this.t.regionOf(options.region));
+    if (snap.status !== 'creating' || options.wait === false) return snap;
+    // Still being taken (202): read it until it is ready or failed.
+    const deadline = Date.now() + (options.waitTimeoutSeconds ?? LONG_WAIT_DEFAULT_SECONDS) * 1000;
+    for (let attempt = 0; snap.status === 'creating'; attempt++) {
+      if (Date.now() >= deadline || options.signal?.aborted) {
+        throw new SandscaleError(0, 'timeout', `snapshot ${snap.id} is still being taken; read it again later`);
+      }
+      await this.t.sleep(Math.min(2000, 500 * 2 ** attempt));
+      const read = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/snapshots/${enc(snap.id)}`, signal: options.signal, approvalId: options.approvalId });
+      snap = toSnapshot(read, snap.region);
+    }
+    if (snap.status === 'failed') {
+      throw new SandscaleError(0, 'snapshot_failed', `snapshot ${snap.id} failed: ${snap.failure ?? 'no reason given'}`);
+    }
+    return snap;
   }
 
   /**
@@ -523,8 +783,42 @@ export class Sandboxes {
       json.for_user = options.forUser;
       json.copy_acknowledged = options.copyAcknowledged === true;
     }
+    if (options.privateNetwork !== undefined) json.private_network = options.privateNetwork;
     const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/fork`, json, ...opts(options) });
     return toFork(raw, this.t.regionOf(options.region));
+  }
+
+  /**
+   * Joins a running sandbox to its private network (yours, or the project's when the setting says
+   * so). It then reaches what the other members offer by name. The server decides: the setting, the
+   * plan, your Run code permission on the box, the same worker and the kill switches.
+   */
+  async joinPrivateNetwork(id: string, options: CallOptions = {}): Promise<PrivateNetworkMembership> {
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/private-network`, ...opts(options) });
+    return toMembership(raw, this.t.regionOf(options.region));
+  }
+
+  /** Takes a sandbox out of its private network; its links close. */
+  async leavePrivateNetwork(id: string, options: CallOptions = {}): Promise<PrivateNetworkMembership> {
+    const raw = await this.t.request<Raw>({ method: 'DELETE', path: `/api/v1/sandbox/instances/${enc(id)}/private-network`, ...opts(options) });
+    return toMembership(raw, this.t.regionOf(options.region));
+  }
+
+  /** What a sandbox offers on its private network and the services of other members it reaches. */
+  async services(id: string, options: CallOptions = {}): Promise<PrivateServices> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/instances/${enc(id)}/services`, ...opts(options) });
+    return toServices(raw, this.t.regionOf(options.region));
+  }
+
+  /** Replaces what a sandbox offers (at most 16 services); an empty list offers nothing. */
+  async setServices(id: string, services: PrivateService[], options: CallOptions = {}): Promise<PrivateServices> {
+    const raw = await this.t.request<Raw>({
+      method: 'PUT',
+      path: `/api/v1/sandbox/instances/${enc(id)}/services`,
+      json: { services: services.map((x) => ({ name: x.name, port: x.port })) },
+      ...opts(options),
+    });
+    return toServices(raw, this.t.regionOf(options.region));
   }
 
   /** Reads a fork and its children. */
@@ -548,22 +842,40 @@ export class Sandboxes {
    * `wait`, or a sandbox without live output) gets the callbacks the final output once
    * (`streamed: false`).
    */
+  /**
+   * Sends one exec. A box still restoring its /workspace from a snapshot (409 sandbox_restoring:
+   * nothing ran) is asked again after the server's retry_after, for at most 10 minutes.
+   */
+  private async execRestored(id: string, body: Raw, timeoutSeconds: number, options: RunOptions): Promise<Raw> {
+    const deadline = Date.now() + RESTORING_RETRY_MS;
+    for (;;) {
+      try {
+        return await this.t.request<Raw>({
+          method: 'POST',
+          path: `/api/v1/sandbox/instances/${enc(id)}/exec`,
+          json: body,
+          timeoutMs: (timeoutSeconds + EXEC_MARGIN_SECONDS) * 1000,
+          ...opts(options),
+        });
+      } catch (e) {
+        if (!(e instanceof SandscaleError) || e.code !== SANDBOX_RESTORING || Date.now() >= deadline || options.signal?.aborted) throw e;
+        const after = 'retryAfterMs' in e && (e.retryAfterMs as number) > 0 ? (e.retryAfterMs as number) : 5000;
+        await this.t.sleep(Math.min(after, 30_000));
+      }
+    }
+  }
+
   async run(id: string, command: string[] | string, options: RunOptions = {}): Promise<RunResult> {
     const argv = typeof command === 'string' ? shellCommand(command) : command;
     const timeoutSeconds = options.timeoutSeconds ?? 60;
     const body: Raw = { command: argv, timeout_sec: timeoutSeconds };
     if (options.env !== undefined) body.env = options.env;
+    if (options.notifyAfterSeconds !== undefined) body.notify_after_sec = options.notifyAfterSeconds;
     if (options.workdir !== undefined) body.workdir = options.workdir;
     if (options.stdin !== undefined) body.stdin = toBase64(options.stdin);
     const live = options.onStdout !== undefined || options.onStderr !== undefined;
     if (live) body.wait = false;
-    const raw = await this.t.request<Raw>({
-      method: 'POST',
-      path: `/api/v1/sandbox/instances/${enc(id)}/exec`,
-      json: body,
-      timeoutMs: (timeoutSeconds + EXEC_MARGIN_SECONDS) * 1000,
-      ...opts(options),
-    });
+    const raw = await this.execRestored(id, body, timeoutSeconds, options);
     if (!live || 'exit_code' in raw) {
       const result = toRunResult(raw, String(raw.stdout ?? ''), String(raw.stderr ?? ''), false);
       if (live) {
@@ -576,16 +888,19 @@ export class Sandboxes {
     const runId = String(raw.run_id ?? '');
     const out = { stdout: '', stderr: '' };
     let end: RunEnd | undefined;
-    for await (const chunk of this.logs(id, runId, { ...opts(options), onDone: (d) => (end = d) })) {
+    const clock = new LiveOutput();
+    for await (const chunk of this.logs(id, runId, { ...opts(options), onDone: (d) => { end = d; clock.ended(); } })) {
       out[chunk.stream] += chunk.data;
-      (chunk.stream === 'stderr' ? options.onStderr : options.onStdout)?.(chunk.data);
+      clock.arrived(chunk.data);
+      clock.call(chunk.stream === 'stderr' ? options.onStderr : options.onStdout, chunk.data);
     }
+    clock.ended();
     let final: Raw = end?.raw ?? {};
     if (end?.exitCode === undefined) {
       // A server whose stream end carries no result: read the run.
       final = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/runs/${enc(runId)}`, ...opts(options) });
     }
-    return toRunResult({ ...final, run_id: runId }, out.stdout, out.stderr, true);
+    return toRunResult({ ...final, run_id: runId }, out.stdout, out.stderr, clock.streamed);
   }
 
   /**
@@ -820,7 +1135,7 @@ export class Sandboxes {
   }
 
   /**
-   * A finished run's output read as test results (https://sandscale.dev/docs/reference/api/sandboxes): `go test -json`
+   * A finished run's output read as test results: `go test -json`
    * prints its report. The counts and every failed test with its file, line and message.
    */
   async runTestResults(runId: string, options: CallOptions & { format?: TestReportFormat } = {}): Promise<TestResults> {
@@ -835,8 +1150,8 @@ export class Sandboxes {
   }
 
   /**
-   * Lets the sandbox reach a repository through the organization's SCM connection
-   * (https://sandscale.dev/docs/reference/api/sandboxes): the answer's `cloneUrl` works inside the sandbox, with no token in
+   * Lets the sandbox reach a repository through the organization's SCM connection:
+   * the answer's `cloneUrl` works inside the sandbox, with no token in
    * it, and `gitConfig` points the repository's usual URL at it.
    */
   async gitGrant(id: string, repository: string, options: CallOptions & { connectionId?: string } = {}): Promise<SandboxGitGrant> {
@@ -847,7 +1162,7 @@ export class Sandboxes {
   }
 
   /**
-   * Clones a repository into the sandbox through a source connection (https://sandscale.dev/docs/reference/api/sandboxes):
+   * Clones a repository into the sandbox through a source connection:
    * grants it, points git's usual URL at the grant (`git config --global ... insteadOf`) and runs
    * `git clone`. No token enters the sandbox. The clone's exit code and error output are returned;
    * 0 is success.
@@ -879,6 +1194,37 @@ export class Sandboxes {
     await this.t.request<Raw>({ method: 'DELETE', path: `/api/v1/sandbox/instances/${enc(id)}/git/repositories/${enc(grantId)}`, ...opts(options) });
   }
 
+  /**
+   * Opens a repository in a new sandbox: starts one, grants it
+   * the repository through the source connection that covers it and starts cloning it into `dir`
+   * (a pull request's head, a ref or the default branch). Nothing starts when no source connection
+   * reaches the repository (404 `repository_not_covered`). Wait for `cloneRunId` before running
+   * commands in `dir`.
+   */
+  async open(
+    repository: string,
+    options: CallOptions & { ref?: string; pullRequest?: number; template?: string; name?: string } = {},
+  ): Promise<OpenedRepository> {
+    const json: Raw = { repository };
+    if (options.ref !== undefined) json.ref = options.ref;
+    if (options.pullRequest !== undefined) json.pull_request = options.pullRequest;
+    if (options.template !== undefined) json.template_id = options.template;
+    if (options.name !== undefined) json.name = options.name;
+    const raw = await this.t.request<Raw>({ method: 'POST', path: '/api/v1/sandbox/open', json, ...opts(options) });
+    return {
+      sandbox: toSandbox((raw.sandbox ?? {}) as Raw, this.t.regionOf(options.region)),
+      repository: String(raw.repository ?? ''),
+      platform: raw.platform === 'gitlab' ? 'gitlab' : 'github',
+      ref: typeof raw.ref === 'string' && raw.ref !== '' ? raw.ref : undefined,
+      pullRequest: typeof raw.pull_request === 'number' && raw.pull_request > 0 ? raw.pull_request : undefined,
+      grantId: String(raw.grant_id ?? ''),
+      mode: raw.mode === 'read_write' ? 'read_write' : 'read',
+      dir: String(raw.dir ?? ''),
+      cloneRunId: typeof raw.clone_run_id === 'string' && raw.clone_run_id !== '' ? raw.clone_run_id : undefined,
+      cloneError: typeof raw.clone_error === 'string' && raw.clone_error !== '' ? raw.clone_error : undefined,
+    };
+  }
+
   /** Opens a pull request from a branch the sandbox pushed, through write mode. */
   async gitPullRequest(id: string, grantId: string, branch: string, title: string, options: CallOptions & { body?: string; base?: string } = {}): Promise<Raw> {
     const json: Raw = { grant_id: grantId, branch, title };
@@ -888,7 +1234,7 @@ export class Sandboxes {
   }
 
   /**
-   * The organization's source connections (https://sandscale.dev/docs/reference/api/sandboxes): which
+   * The organization's source connections: which
    * repositories sandboxes may be granted with `gitGrant`, never a credential. Connecting and
    * changing them is a person's in the console.
    */
@@ -904,7 +1250,128 @@ export class Sandboxes {
   }
 
   /**
-   * Starts an interactive session (https://sandscale.dev/docs/reference/api/sandboxes): a shell, or `command`, kept by the
+   * The repositories one source connection reaches (a GitHub installation's repositories), each
+   * marked `listed` when sandboxes may be granted it. Adding one to the list is a person's act in
+   * the console; `configureUrl` is where a person changes what the GitHub installation reaches.
+   */
+  async sourceAvailableRepositories(sourceId: string, options: CallOptions = {}): Promise<AvailableRepositories> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/sources/${enc(sourceId)}/available-repositories`, ...opts(options) });
+    return {
+      sourceId: String(raw.source_id ?? ''),
+      repositories: Array.isArray(raw.repositories)
+        ? raw.repositories.map((r) => {
+            const x = (r ?? {}) as Raw;
+            return {
+              repository: String(x.repository ?? ''),
+              private: x.private === true,
+              defaultBranch: typeof x.default_branch === 'string' && x.default_branch !== '' ? x.default_branch : undefined,
+              listed: x.listed === true,
+            };
+          })
+        : [],
+      truncated: raw.truncated === true,
+      configureUrl: typeof raw.configure_url === 'string' && raw.configure_url !== '' ? raw.configure_url : undefined,
+    };
+  }
+
+  /**
+   * Commits every change in the checkout, pushes it on a branch through the sandbox's git relay (no
+   * token in the sandbox) and opens a pull request from it, in one call. The grant's branch prefix
+   * is added to `branch` when it is missing.
+   */
+  async gitPublish(id: string, publish: GitPublishOptions, options: CallOptions = {}): Promise<GitPublishResult> {
+    const json: Raw = { branch: publish.branch, title: publish.title };
+    if (publish.grantId !== undefined) json.grant_id = publish.grantId;
+    if (publish.repository !== undefined) json.repository = publish.repository;
+    if (publish.dir !== undefined) json.dir = publish.dir;
+    if (publish.message !== undefined) json.message = publish.message;
+    if (publish.body !== undefined) json.body = publish.body;
+    if (publish.base !== undefined) json.base = publish.base;
+    const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/git/publish`, json, ...opts(options) });
+    const pr = (raw.pull_request ?? {}) as Raw;
+    return {
+      grantId: String(raw.grant_id ?? ''),
+      repository: String(raw.repository ?? ''),
+      branch: String(raw.branch ?? ''),
+      commit: String(raw.commit ?? ''),
+      committed: raw.committed === true,
+      runId: String(raw.run_id ?? ''),
+      pullRequest: { number: typeof pr.number === 'number' ? pr.number : 0, url: String(pr.url ?? ''), raw: pr },
+    };
+  }
+
+  /**
+   * The organization's Discord servers connected through the Sandscale Discord app, with the
+   * channels people picked for event groups: the only channels `postDiscordMessage` reaches.
+   * Connecting, picking channels and disconnecting are a person's in the console
+   * (Integrations > Discord).
+   */
+  async discordConnections(options: CallOptions = {}): Promise<Raw[]> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: '/api/v1/sandbox/integrations/discord/connections', ...opts(options) });
+    return Array.isArray(raw.connections) ? (raw.connections as Raw[]).filter((c) => c !== null && typeof c === 'object') : [];
+  }
+
+  /** The text channels of a connected Discord server. */
+  async discordChannels(guildId: string, options: CallOptions = {}): Promise<Raw[]> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: `/api/v1/sandbox/integrations/discord/guilds/${enc(guildId)}/channels`, ...opts(options) });
+    return Array.isArray(raw.channels) ? (raw.channels as Raw[]).filter((c) => c !== null && typeof c === 'object') : [];
+  }
+
+  /**
+   * Posts text (1 to 2000 characters) as the Sandscale bot to a channel a person picked; any other
+   * channel is refused with `discord_channel_not_linked`. Mentions never ping.
+   */
+  async postDiscordMessage(guildId: string, channelId: string, text: string, options: CallOptions = {}): Promise<void> {
+    await this.t.request<Raw>({ method: 'POST', path: '/api/v1/sandbox/integrations/discord/messages', json: { guild_id: guildId, channel_id: channelId, text }, ...opts(options) });
+  }
+
+  /**
+   * The Linear workspaces and Jira sites the organization connected (docs: issue links). Only their
+   * issues can be linked. Connecting and disconnecting are a person's in the console.
+   */
+  async issueTrackers(options: CallOptions = {}): Promise<Raw[]> {
+    const raw = await this.t.request<Raw>({ method: 'GET', path: '/api/v1/sandbox/issue-trackers', ...opts(options) });
+    return Array.isArray(raw.connections) ? (raw.connections as Raw[]) : [];
+  }
+
+  /**
+   * Links a run or sandbox you started, or a pull request URL of a repository on the organization's
+   * source connections, to an issue named by its key (ENG-123) or URL. Sandscale comments the link on
+   * the issue once (never output); the same pair again answers the existing link.
+   */
+  async linkIssue(
+    issue: string,
+    targetKind: 'run' | 'sandbox' | 'pull_request',
+    targetId: string,
+    options: CallOptions & { provider?: 'linear' | 'jira' } = {},
+  ): Promise<Raw> {
+    const json: Raw = { issue, target_kind: targetKind, target_id: targetId };
+    if (options.provider !== undefined) json.provider = options.provider;
+    return this.t.request<Raw>({ method: 'POST', path: '/api/v1/sandbox/issue-links', json, ...opts(options) });
+  }
+
+  /** The organization's issue links, newest first, filtered by provider, target or issue key. */
+  async issueLinks(
+    filter: { provider?: 'linear' | 'jira'; targetKind?: 'run' | 'sandbox' | 'pull_request'; targetId?: string; issueKey?: string } = {},
+    options: CallOptions = {},
+  ): Promise<Raw[]> {
+    const q = new URLSearchParams();
+    if (filter.provider) q.set('provider', filter.provider);
+    if (filter.targetKind) q.set('target_kind', filter.targetKind);
+    if (filter.targetId) q.set('target_id', filter.targetId);
+    if (filter.issueKey) q.set('issue_key', filter.issueKey);
+    const qs = q.toString();
+    const raw = await this.t.request<Raw>({ method: 'GET', path: '/api/v1/sandbox/issue-links' + (qs ? `?${qs}` : ''), ...opts(options) });
+    return Array.isArray(raw.links) ? (raw.links as Raw[]) : [];
+  }
+
+  /** Removes an issue link you made; the comment on the issue stays. */
+  async unlinkIssue(linkId: string, options: CallOptions = {}): Promise<void> {
+    await this.t.request<Raw>({ method: 'DELETE', path: `/api/v1/sandbox/issue-links/${enc(linkId)}`, ...opts(options) });
+  }
+
+  /**
+   * Starts an interactive session: a shell, or `command`, kept by the
    * sandbox between calls, its standard input open, on a terminal with `pty`.
    */
   async startSession(id: string, options: StartSessionOptions = {}): Promise<SessionInfo> {
@@ -974,7 +1441,7 @@ export class Sandboxes {
   /**
    * A single-use ticket for a session's live WebSocket, for a browser page that holds no token:
    * call it from your server with the person's own sign-in session, then the page opens
-   * `wss://<api host>` + `path` offering `subprotocols` within 30 seconds (https://sandscale.dev/docs/reference/api/sandboxes).
+   * `wss://<api host>` + `path` offering `subprotocols` within 30 seconds.
    */
   async sessionTicket(id: string, sessionId: string, origin: string, options: CallOptions = {}): Promise<SessionTicket> {
     const raw = await this.t.request<Raw>({ method: 'POST', path: `/api/v1/sandbox/instances/${enc(id)}/sessions/${enc(sessionId)}/tickets`, json: { origin }, ...opts(options) });
@@ -1114,6 +1581,29 @@ export class Sandboxes {
     return raw.visibilities ?? ['team'];
   }
 
+  /** Whether a public link can be made to sandbox `id` now and, if not, why (see `PublicPreviewStatus`). */
+  async publicPreviewStatus(id: string, options: CallOptions = {}): Promise<PublicPreviewStatus> {
+    const raw = await this.t.request<{ public?: Raw }>({ method: 'GET', path: `/api/v1/sandbox/instances/${enc(id)}/preview-links`, ...opts(options) });
+    if (!raw.public) return { available: false, code: 'public_preview_unavailable', reason: 'public links are not available here', reservedPorts: [] };
+    return toPublicPreviewStatus(raw.public);
+  }
+
+  /** The organization's public preview switch. */
+  async publicPreviewPolicy(options: CallOptions = {}): Promise<PublicPreviewPolicy> {
+    return toPublicPreviewPolicy(await this.t.request<Raw>({ method: 'GET', path: '/api/v1/sandbox/policy/public-preview', ...opts(options) }));
+  }
+
+  /**
+   * Turns public preview links on or off for the organization. Turning them on is done by a person
+   * in their own signed-in session and is re-verified (`person_required` for API keys and agents).
+   * Turning them off ends every live public link of the organization at once.
+   */
+  async setPublicPreview(on: boolean, options: CallOptions = {}): Promise<PublicPreviewPolicy> {
+    return toPublicPreviewPolicy(
+      await this.t.request<Raw>({ method: 'PUT', path: '/api/v1/sandbox/policy/public-preview', json: { public_links: on }, ...opts(options) }),
+    );
+  }
+
   /** Revokes a preview link; its sessions end with it. */
   async revokePreviewLink(id: string, linkId: string, options: CallOptions = {}): Promise<void> {
     await this.t.request({ method: 'DELETE', path: `/api/v1/sandbox/instances/${enc(id)}/preview-links/${enc(linkId)}`, ...opts(options) });
@@ -1194,11 +1684,54 @@ export function date(v: unknown): Date | undefined {
   return typeof v === 'string' && v ? new Date(v) : undefined;
 }
 
+/** A queued start as the server answers it. */
+export function toQueuedStart(raw: Raw): QueuedStart {
+  return {
+    id: String(raw.id ?? ''),
+    batchId: (raw.batch_id as string) || undefined,
+    priority: Number(raw.priority ?? 0),
+    state: String(raw.state ?? ''),
+    waitReason: (raw.wait_reason as string) || undefined,
+    waitDetail: (raw.wait_detail as string) || undefined,
+    position: typeof raw.position === 'number' ? raw.position : undefined,
+    waitedSeconds: Number(raw.waited_seconds ?? 0),
+    sandboxId: (raw.instance_id as string) || undefined,
+    errorCode: (raw.error_code as string) || undefined,
+    errorMessage: (raw.error_message as string) || undefined,
+  };
+}
+
+function toSnapshotBatch(raw: Raw, region: Region | undefined): SnapshotBatch {
+  const starts = ((raw.starts as Raw[] | undefined) ?? []).map((s) => ({
+    startId: String(s.start_id ?? s.id ?? ''),
+    sandboxId: ((s.sandbox_id ?? s.instance_id) as string | undefined) || undefined,
+    state: String(s.state ?? ''),
+    errorCode: (s.error_code as string | undefined) || undefined,
+    errorMessage: (s.error_message as string | undefined) || undefined,
+    start: (s.start as string | undefined) || undefined,
+  }));
+  return {
+    batchId: String(raw.batch_id ?? ''),
+    count: Number(raw.count ?? starts.length),
+    depth: Number(raw.depth ?? 0),
+    snapshotId: String(raw.snapshot_id ?? ''),
+    started: Number(raw.started ?? starts.filter((s) => s.state === 'started').length),
+    failed: Number(raw.failed ?? starts.filter((s) => s.state === 'failed').length),
+    starting: Number(raw.starting ?? starts.filter((s) => s.state === 'dispatching' || s.state === 'queued').length),
+    // An older server answers when the batch ended and sends no complete.
+    complete: typeof raw.complete === 'boolean' ? raw.complete : !starts.some((s) => s.state === 'dispatching' || s.state === 'queued'),
+    starts,
+    sandboxIds: starts.filter((s) => s.state === 'started' && s.sandboxId).map((s) => s.sandboxId as string),
+    region,
+  };
+}
+
 function toSandbox(raw: Raw, region: Region | undefined): Sandbox {
   const suspend = raw.suspend as Raw | undefined;
   return {
     id: String(raw.id),
     status: String(raw.status ?? ''),
+    restore: toRestore(raw.restore),
     name: raw.name as string | undefined,
     templateId: (raw.template_id as string) || undefined,
     template: (raw.template as string) || undefined,
@@ -1217,8 +1750,42 @@ function toSandbox(raw: Raw, region: Region | undefined): Sandbox {
     suspend: suspend
       ? { canPause: suspend.can_pause === true, canResume: suspend.can_resume === true, reason: suspend.reason as string | undefined }
       : undefined,
-    region,
+    start: raw.start === 'warm' || raw.start === 'cold' ? raw.start : undefined,
+    repo: toRepoCheckout(raw.repo),
+    region: (raw.region as Region | undefined) || region,
     raw,
+  };
+}
+
+function toRestore(v: unknown): Sandbox['restore'] {
+  if (!v || typeof v !== 'object') return undefined;
+  const raw = v as Raw;
+  return { snapshotId: String(raw.snapshot_id ?? ''), startedAt: date(raw.started_at) };
+}
+
+function toRepoCheckout(v: unknown): RepoCheckout | undefined {
+  if (!v || typeof v !== 'object') return undefined;
+  const raw = v as Raw;
+  return {
+    repository: String(raw.repository ?? ''),
+    ref: (raw.ref as string) || undefined,
+    commit: (raw.commit as string) || undefined,
+    dir: String(raw.dir ?? ''),
+    grantId: (raw.grant_id as string) || undefined,
+    mode: (raw.mode as string) || undefined,
+    cloneMs: Number(raw.clone_ms ?? 0),
+    caches: Array.isArray(raw.caches)
+      ? raw.caches.map((c) => {
+          const e = (c ?? {}) as Raw;
+          return {
+            ecosystem: String(e.ecosystem ?? ''),
+            lockfile: String(e.lockfile ?? ''),
+            status: String(e.status ?? ''),
+            reason: (e.reason as string) || undefined,
+            savedBy: (e.saved_by as string) || undefined,
+          };
+        })
+      : [],
   };
 }
 
@@ -1238,6 +1805,24 @@ function toPortExposure(raw: Raw, region: Region | undefined): PortExposure {
     subprotocol: String(raw.subprotocol ?? ''),
     region,
     raw,
+  };
+}
+
+function toPublicPreviewStatus(raw: Raw): PublicPreviewStatus {
+  return {
+    available: raw.available === true,
+    code: typeof raw.code === 'string' && raw.code ? raw.code : undefined,
+    reason: typeof raw.reason === 'string' && raw.reason ? raw.reason : undefined,
+    reservedPorts: Array.isArray(raw.reserved_ports) ? raw.reserved_ports.filter((p): p is number => typeof p === 'number') : [],
+  };
+}
+
+function toPublicPreviewPolicy(raw: Raw): PublicPreviewPolicy {
+  return {
+    ...toPublicPreviewStatus(raw),
+    publicLinks: raw.public_links === true,
+    updatedBy: typeof raw.updated_by === 'string' && raw.updated_by ? raw.updated_by : undefined,
+    updatedAt: typeof raw.updated_at === 'string' && raw.updated_at ? new Date(raw.updated_at) : undefined,
   };
 }
 
@@ -1286,6 +1871,37 @@ export interface RunEnd {
   raw: Raw;
 }
 
+function strings(v: unknown): string[] {
+  return Array.isArray(v) ? v.map(String) : [];
+}
+
+function toSandboxNetwork(r: Raw, region: Region | undefined): SandboxNetwork {
+  const limits = (r.limits ?? {}) as Raw;
+  return {
+    sandboxId: String(r.sandbox_id ?? ''),
+    mode: String(r.mode ?? ''),
+    canAdd: r.can_add === true,
+    reason: r.reason ? String(r.reason) : undefined,
+    organizationHosts: strings(r.organization_hosts),
+    added: (Array.isArray(r.added) ? r.added : []).map((a) => {
+      const x = (a ?? {}) as Raw;
+      return {
+        host: String(x.host ?? ''),
+        personId: String(x.person_id ?? ''),
+        agent: x.agent ? String(x.agent) : undefined,
+        copiedFrom: x.copied_from ? String(x.copied_from) : undefined,
+        createdAt: date(x.created_at),
+        appliedAt: date(x.applied_at),
+        inForce: x.in_force === true,
+      };
+    }),
+    hostsInForce: strings(r.hosts_in_force),
+    howToAdd: r.how_to_add ? String(r.how_to_add) : undefined,
+    maxAddedHosts: typeof limits.max_added_hosts === 'number' ? limits.max_added_hosts : undefined,
+    region,
+  };
+}
+
 function toNotices(raw: unknown): Notice[] {
   if (!Array.isArray(raw)) return [];
   return raw
@@ -1293,7 +1909,7 @@ function toNotices(raw: unknown): Notice[] {
     .map((n) => ({ ...n, id: String(n.id ?? n.kind), kind: String(n.kind), message: String(n.message ?? '') }) as Notice);
 }
 
-/** A view of a run's output (https://sandscale.dev/docs/reference/api/sandboxes). */
+/** A view of a run's output. */
 export interface OutputViewRequest {
   kind: 'tail' | 'head' | 'range' | 'search' | 'errors';
   /** Default both; lines count from 1 in each stream. */
@@ -1340,7 +1956,7 @@ export interface OutputView {
   numberedFromWindow?: boolean;
 }
 
-function viewQuery(v: OutputViewRequest): Record<string, string | number | boolean | undefined> {
+export function viewQuery(v: OutputViewRequest): Record<string, string | number | boolean | undefined> {
   return {
     view: v.kind,
     stream: v.stream,
@@ -1355,7 +1971,7 @@ function viewQuery(v: OutputViewRequest): Record<string, string | number | boole
   };
 }
 
-function toOutputView(raw: unknown): OutputView | undefined {
+export function toOutputView(raw: unknown): OutputView | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const v = raw as Raw;
   const totals = (v.total_lines ?? {}) as Raw;
@@ -1498,7 +2114,7 @@ function toRunResult(raw: Raw, stdout: string, stderr: string, streamed: boolean
   };
 }
 
-/** The notices of an answer (https://sandscale.dev/docs/reference/api/sandboxes); entries without a kind are left out. */
+/** The notices of an answer; entries without a kind are left out. */
 export function noticesOf(raw: unknown): Notice[] {
   if (!Array.isArray(raw)) return [];
   return raw
@@ -1636,6 +2252,23 @@ function toTestResults(raw: Raw): TestResults {
   };
 }
 
+/** A repository Open in Sandscale opened: the sandbox, its grant and the clone running in it. */
+export interface OpenedRepository {
+  sandbox: Sandbox;
+  repository: string;
+  platform: 'github' | 'gitlab';
+  ref?: string;
+  pullRequest?: number;
+  grantId: string;
+  mode: 'read' | 'read_write';
+  /** Where the repository is cloned (/workspace/<name>). */
+  dir: string;
+  /** The clone's run: wait for it before running commands in `dir`. */
+  cloneRunId?: string;
+  /** Why the clone did not start; the sandbox and the grant stand. */
+  cloneError?: string;
+}
+
 /** A repository a sandbox reaches through the organization's SCM connection. */
 export interface SandboxGitGrant {
   grantId: string;
@@ -1659,6 +2292,46 @@ function toGitGrant(raw: Raw): SandboxGitGrant {
     branches: Array.isArray(raw.branches) ? raw.branches.map(String) : [],
     endedAt: typeof raw.ended_at === 'string' ? raw.ended_at : undefined,
   };
+}
+
+/** One repository a source connection reaches. */
+export interface AvailableRepository {
+  repository: string;
+  private: boolean;
+  defaultBranch?: string;
+  /** On the connection's list: sandboxes may be granted it. */
+  listed: boolean;
+}
+
+/** What one source connection reaches. */
+export interface AvailableRepositories {
+  sourceId: string;
+  repositories: AvailableRepository[];
+  truncated: boolean;
+  configureUrl?: string;
+}
+
+/** A publish: the grant (or its repository), the branch and the pull request's title. */
+export interface GitPublishOptions {
+  grantId?: string;
+  repository?: string;
+  dir?: string;
+  branch: string;
+  message?: string;
+  title: string;
+  body?: string;
+  base?: string;
+}
+
+/** A published change. */
+export interface GitPublishResult {
+  grantId: string;
+  repository: string;
+  branch: string;
+  commit: string;
+  committed: boolean;
+  runId: string;
+  pullRequest: { number: number; url: string; raw: Record<string, unknown> };
 }
 
 /** A source connection of a Sandscale organization. It never carries a credential. */

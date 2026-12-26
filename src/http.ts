@@ -15,10 +15,12 @@ const FRONT_DOOR_HOST = 'api.sandscale.dev';
  * Regions the front door forwards to: the global plane serves us1 itself, so a call for another
  * region goes to api.sandscale.dev with `region=<cell id>` and the global plane sends it on. A
  * regional host does not accept a global API key or sign-in token: regional cells create no API
- * keys of their own, the global plane forwards with the caller's credential (https://sandscale.dev/docs/concepts/regions).
+ * keys of their own, the global plane forwards with the caller's credential.
  */
 const REGIONAL_COMPUTE_PATHS: readonly RegExp[] = [
   /^\/api\/v1\/sandbox\/instances(\/|$)/,
+  // A snapshot is listed, read and deleted in the region of the sandbox it was taken from.
+  /^\/api\/v1\/sandbox\/snapshots(\/|$)/,
   /^\/api\/v1\/orgs\/[^/]+\/workspaces(\/|$)/,
   /^\/api\/v1\/orgs\/[^/]+\/build\/leases(\/|$)/,
   /^\/api\/v1\/orgs\/[^/]+\/build\/pools\/[^/]+\/leases(\/|$)/,
@@ -89,6 +91,14 @@ export interface RequestSpec {
   idempotencyKey?: string;
   /** Sent as `X-Keystone-Approval`: the repeat of a call its person approved. */
   approvalId?: string;
+  /**
+   * Sends no credential and no organization header: the path carries its own (an upload link's
+   * token). It goes to the region's own API host, never through the front door's forwarding, and
+   * is never retried or sent to another region.
+   */
+  noCredential?: boolean;
+  /** Sent as `X-Keystone-Elevation`: the person's re-verification of this exact request. */
+  elevation?: string;
 }
 
 interface RegionEntry {
@@ -146,7 +156,7 @@ export class Transport {
   private regionList?: { at: number; entries: RegionEntry[] };
   /**
    * The API origin of the organization's home region, learned from a `421 wrong_region` answer's
-   * `region_url` (https://sandscale.dev/docs/concepts/regions): calls that name no region go
+   * `region_url`: calls that name no region go
    * there from then on. Undefined until such an answer.
    */
   private home?: string;
@@ -273,6 +283,7 @@ export class Transport {
   /** Sends one request, retrying safe calls, and returns the successful response. */
   async fetchResponse(spec: RequestSpec): Promise<Response> {
     const region = this.regionOf(spec.region);
+    if (spec.noCredential) return this.fetchWithoutCredential(spec, region);
     let origin = await this.originFor(region);
     const params = new URLSearchParams();
     for (const [k, v] of Object.entries(spec.query ?? {})) {
@@ -282,12 +293,12 @@ export class Transport {
     }
     const forwarded = this.forwardedRegion(region);
     if (forwarded !== undefined) {
-      // Only sandboxes, cloud workspaces and build leases are served in another region. Every other
-      // route (objects, templates, policy, webhooks, snapshots, traces, lab hosts, agent tasks, ...)
+      // Only sandboxes (and their snapshots), cloud workspaces and build leases are served in another region. Every other
+      // route (objects, templates, policy, webhooks, traces, lab hosts, agent tasks, ...)
       // is served in the US only: sending it would run it there, so it is refused here, before any
       // request (data residency).
       if (!REGIONAL_COMPUTE_PATHS.some((re) => re.test(spec.path))) {
-        throw new RegionError(0, 'region_unsupported', `${spec.path} is served in the US only; region ${String(region)} applies to sandboxes, workspaces and build leases. Omit region (or use us) for this call`);
+        throw new RegionError(0, 'region_unsupported', `${spec.path} is served in the US only; region ${String(region)} applies to sandboxes, their snapshots, workspaces and build leases. Omit region (or use us) for this call`);
       }
       if (!params.has('region')) params.set('region', forwarded);
     }
@@ -302,6 +313,7 @@ export class Transport {
     if (this.orgId) headers['X-Org-ID'] = this.orgId;
     if (spec.idempotencyKey) headers['Idempotency-Key'] = spec.idempotencyKey;
     if (spec.approvalId) headers['X-Keystone-Approval'] = spec.approvalId;
+    if (spec.elevation) headers['X-Keystone-Elevation'] = spec.elevation;
     let body: BodyInit | undefined;
     if (spec.body !== undefined) {
       headers['Content-Type'] = spec.contentType ?? 'application/octet-stream';
@@ -353,6 +365,24 @@ export class Transport {
   }
 
   /**
+   * One request with no credential (an upload link): no Authorization, no X-Org-ID, no retry. A
+   * forwarded region (eu on api.sandscale.dev) is sent to that region's own API host, since the
+   * front door forwards a call by its credential and this one carries none.
+   */
+  private async fetchWithoutCredential(spec: RequestSpec, region: Region | undefined): Promise<Response> {
+    const forwarded = this.forwardedRegion(region);
+    const origin = forwarded !== undefined && region !== undefined ? SANDSCALE_REGION_URLS[sandscaleRegion(region)] : await this.originFor(region);
+    const headers: Record<string, string> = {
+      Accept: spec.accept ?? 'application/json',
+      'User-Agent': `sandscale-sdk-typescript/${VERSION}`,
+    };
+    if (spec.body !== undefined) headers['Content-Type'] = spec.contentType ?? 'application/octet-stream';
+    const response = await this.send(spec.method, `${origin}${spec.path}`, headers, spec.body as BodyInit | undefined, spec.timeoutMs, spec.signal);
+    if (response.ok) return response;
+    throw parseErrorBody(response.status, response.statusText, await response.text(), response.headers);
+  }
+
+  /**
    * The origin of a `wrong_region` answer's `region_url` when it may receive this client's
    * credential: https, and one of Sandscale's regional APIs (on api.sandscale.dev) or an API URL of
    * the server's own region list (elsewhere). Undefined otherwise: the error is then thrown.
@@ -397,9 +427,14 @@ export class Transport {
     } catch (e) {
       if (signal?.aborted) throw e;
       const reason = timeout.aborted ? 'timed out' : 'failed';
-      throw new ConnectionError(`${method} ${new URL(url).pathname} ${reason}`, e);
+      throw new ConnectionError(`${method} ${redactLinkToken(new URL(url).pathname)} ${reason}`, e);
     }
   }
+}
+
+/** A path with an upload or download link's token replaced, for messages: the token is a credential. */
+export function redactLinkToken(path: string): string {
+  return path.replace(/(\/api\/v1\/sandbox\/(?:upload|file)-links\/)[^/?]+/, '$1<token>');
 }
 
 /** A body that can be sent a second time (not a stream). */

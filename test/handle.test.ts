@@ -151,3 +151,22 @@ describe('test results on the handle', () => {
     }
   });
 });
+
+describe('open in sandscale', () => {
+  it('opens a pull request of a repository in a new sandbox', async () => {
+    const api = await new MockServer().start();
+    try {
+      api.json('POST', '/api/v1/sandbox/open', 201, {
+        sandbox: { id: 'sb', status: 'running' }, repository: 'acme/app', platform: 'github', pull_request: 42,
+        grant_id: 'g1', mode: 'read', dir: '/workspace/app', clone_run_id: 'r1',
+      });
+      const c = new Sandscale({ apiKey: 'k', baseUrl: api.url, maxRetries: 0 });
+      const opened = await c.sandboxes.open('acme/app', { pullRequest: 42 });
+      expect(opened).toMatchObject({ repository: 'acme/app', pullRequest: 42, grantId: 'g1', dir: '/workspace/app', cloneRunId: 'r1' });
+      expect(opened.sandbox.id).toBe('sb');
+      expect(JSON.parse(api.requests[0].body)).toEqual({ repository: 'acme/app', pull_request: 42 });
+    } finally {
+      await api.stop();
+    }
+  });
+});
